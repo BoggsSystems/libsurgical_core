@@ -1,0 +1,56 @@
+// 3D AI Margin Segmentation & Galvo Micro-Ablation Trajectories
+// Namespace: SurgicalCore.Pathology
+
+include "common_types.fbs";
+
+namespace SurgicalCore.Pathology;
+
+enum TissueClass : uint8 {
+    BACKGROUND = 0,
+    NORMAL_TISSUE = 1,
+    TARGET_PATHOLOGY = 2,
+    INFILTRATIVE_PATHOLOGY = 3,
+    SUPERFICIAL_PATHOLOGY = 4,
+    BENIGN_INFLAMMATION = 5,
+    BOUNDARY_STRUCTURE = 6,
+    ADNEXAL_OR_STROMAL_FEATURE = 7
+}
+
+struct MarginVertex {
+    pos: SurgicalCore.Common.Vec3f;
+    normal: SurgicalCore.Common.Vec3f;
+    pathology_probability: float; // 0.00 to 1.00
+    classification: TissueClass;
+    indication_class_id: uint16;  // Profile-defined class index
+}
+
+table MarginVolumeIsoSurface {
+    stage_id: uint32;
+    timestamp: SurgicalCore.Common.TimestampNs;
+    voxel_pitch_um: SurgicalCore.Common.Vec3f; // e.g. 1.2 x 1.2 x 1.2 um
+    bounds: SurgicalCore.Common.BoundingBox3D;
+    vertices: [MarginVertex];
+    indices: [uint32];
+    deepest_invasion_depth_um: float;
+    cleared_margin_percentage: float;      // 0.0 to 100.0%
+}
+
+struct LaserPulseTarget {
+    x_um: float;
+    y_um: float;
+    z_um: float;
+    energy_uj: float;            // Microjoule pulse dose
+    dwell_time_us: uint16;       // Microsecond spot duration
+    is_positive_margin: bool;
+}
+
+table GalvoTrajectoryPlan {
+    plan_id: uint64;
+    stage_id: uint32;
+    timestamp: SurgicalCore.Common.TimestampNs;
+    surgeon_approved: bool;
+    estimated_duration_ms: uint32;
+    pulse_sequence: [LaserPulseTarget];
+}
+
+root_type MarginVolumeIsoSurface;

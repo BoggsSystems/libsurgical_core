@@ -1,0 +1,46 @@
+// Hardware Safety Interlocks, Motion Watchdogs & Surgical Audit Records
+// Namespace: SurgicalCore.Safety
+
+include "common_types.fbs";
+
+namespace SurgicalCore.Safety;
+
+enum ShutterState : uint8 {
+    DROPPED_SAFE = 0,
+    ARMED = 1,
+    OPEN_FIRING = 2,
+    FAULT_TRIPPED = 3
+}
+
+enum SafetyInterlockSource : uint8 {
+    NONE = 0,
+    E_STOP_BUTTON = 1,
+    MOTION_WATCHDOG_DISPLACEMENT = 2,
+    FOOT_PEDAL_RELEASE = 3,
+    OPTICAL_FIBER_BREAK = 4,
+    SMOKE_EVAC_FLOW_LOW = 5,
+    FPGA_HEARTBEAT_TIMEOUT = 6,
+    GALVO_POSITION_ERROR = 7
+}
+
+table MotionWatchdogHeartbeat {
+    timestamp: SurgicalCore.Common.TimestampNs;
+    heartbeat_id: uint64;
+    displacement_mm: float;      // Real-time displacement from origin
+    velocity_mm_s: float;
+    tracking_confidence: float;
+    trip_triggered: bool;
+    cause: SafetyInterlockSource;
+}
+
+table SurgicalAuditRecord {
+    record_id: uint64;
+    timestamp: SurgicalCore.Common.TimestampNs;
+    patient_id_hash: string;
+    stage_number: uint16;
+    action_type: string;         // e.g. "SURGEON_APPROVED_MARGIN_STAGE_1"
+    shutter_state: ShutterState;
+    digital_signature: [uint8];
+}
+
+root_type MotionWatchdogHeartbeat;

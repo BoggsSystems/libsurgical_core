@@ -1,0 +1,30 @@
+# Build directories
+build/
+bin/
+lib/
+*.o
+*.a
+*.dylib
+*.so
+target/
+
+# Simulation outputs & test datasets
+sim_output/
+data/
+Testing/
+*.bin
+*.dat
+
+# Python & Node artifacts
+__pycache__/
+*.pyc
+node_modules/
+dist/
+
+# OS & IDE
+.DS_Store
+.vscode/
+.idea/
+
+# Spool directories
+*_spool/

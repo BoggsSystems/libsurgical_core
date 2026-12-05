@@ -1,0 +1,32 @@
+// Common Mathematical and Coordinate Primitives for Smart Mohs Platform
+// Namespace: SurgicalCore.Common
+
+namespace SurgicalCore.Common;
+
+struct Vec3f {
+    x: float;
+    y: float;
+    z: float;
+}
+
+struct Vec3d {
+    x: double;
+    y: double;
+    z: double;
+}
+
+struct Quaternionf {
+    x: float;
+    y: float;
+    z: float;
+    w: float;
+}
+
+struct BoundingBox3D {
+    min: Vec3f;
+    max: Vec3f;
+}
+
+struct TimestampNs {
+    nanoseconds: uint64;
+}

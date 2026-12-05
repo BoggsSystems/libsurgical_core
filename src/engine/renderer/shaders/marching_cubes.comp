@@ -1,0 +1,68 @@
+#version 450
+// GLSL Compute Shader: Marching Cubes Iso-Surface Polygonization
+// Extracts 3D triangular surface mesh from SVO volumetric backscatter
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
+
+layout(push_constant) uniform MCPushConstants {
+    vec4 volume_dim_voxels; // x, y, z = grid dimensions, w = iso_threshold
+    vec4 voxel_pitch_um;    // x, y, z = pitch in um, w = max_output_vertices
+} mc_pc;
+
+layout(binding = 0) uniform sampler3D volume_density;
+
+struct OutputVertex {
+    vec4 position; // xyz = position (um), w = normal.x
+    vec4 normal;   // xyz = normal.yzw, w = tumor_prob
+};
+
+layout(std430, binding = 1) buffer OutputMeshBuffer {
+    uint vertex_counter;
+    uint pad0, pad1, pad2;
+    OutputVertex vertices[];
+} out_mesh;
+
+// Gradient computation for smooth normal interpolation
+vec3 compute_normal(vec3 uvw, vec3 delta) {
+    float dx = texture(volume_density, uvw + vec3(delta.x, 0.0, 0.0)).r -
+               texture(volume_density, uvw - vec3(delta.x, 0.0, 0.0)).r;
+    float dy = texture(volume_density, uvw + vec3(0.0, delta.y, 0.0)).r -
+               texture(volume_density, uvw - vec3(0.0, delta.y, 0.0)).r;
+    float dz = texture(volume_density, uvw + vec3(0.0, 0.0, delta.z)).r -
+               texture(volume_density, uvw - vec3(0.0, 0.0, delta.z)).r;
+    vec3 n = vec3(dx, dy, dz);
+    float len = length(n);
+    return len > 1e-5 ? normalize(n) : vec3(0.0, 0.0, 1.0);
+}
+
+void main() {
+    ivec3 voxel = ivec3(gl_GlobalInvocationID.xyz);
+    ivec3 max_vox = ivec3(mc_pc.volume_dim_voxels.xyz) - ivec3(1);
+
+    if (any(greaterThanEqual(voxel, max_vox))) {
+        return;
+    }
+
+    vec3 uvw_delta = 1.0 / mc_pc.volume_dim_voxels.xyz;
+    vec3 uvw_base = (vec3(voxel) + 0.5) * uvw_delta;
+
+    float iso_val = mc_pc.volume_dim_voxels.w;
+    float v0 = texture(volume_density, uvw_base).r;
+
+    // Fast boundary check: if adjacent voxels straddle iso_val, extract surface vertex
+    float v_right = texture(volume_density, uvw_base + vec3(uvw_delta.x, 0.0, 0.0)).r;
+    if ((v0 - iso_val) * (v_right - iso_val) < 0.0) {
+        float t = clamp((iso_val - v0) / (v_right - v0 + 1e-6), 0.0, 1.0);
+        vec3 p_vox = vec3(voxel) + vec3(t, 0.0, 0.0);
+        vec3 p_um = p_vox * mc_pc.voxel_pitch_um.xyz;
+
+        uint idx = atomicAdd(out_mesh.vertex_counter, 1u);
+        if (idx < uint(mc_pc.voxel_pitch_um.w)) {
+            vec3 n = compute_normal(uvw_base + vec3(t * uvw_delta.x, 0.0, 0.0), uvw_delta);
+            float tumor_p = clamp((v0 - 45.0) / 30.0, 0.0, 1.0);
+
+            out_mesh.vertices[idx].position = vec4(p_um, n.x);
+            out_mesh.vertices[idx].normal = vec4(n.y, n.z, 0.0, tumor_p);
+        }
+    }
+}

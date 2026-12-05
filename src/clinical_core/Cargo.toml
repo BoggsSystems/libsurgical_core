@@ -1,0 +1,12 @@
+[package]
+name = "surgical_clinical"
+version = "0.1.0"
+edition = "2021"
+authors = ["SurgicalCore Engineering Team"]
+description = "High-performance, memory-safe clinical data layer for SurgicalCore"
+
+[lib]
+name = "surgical_clinical"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]

@@ -1,0 +1,207 @@
+#version 450
+// GLSL Compute Shader: Volumetric DDA Raymarching with Digital H&E Pseudocolor & Oblique Slicing
+// Target: Vulkan 1.3 Compute Pipeline (MoltenVK on macOS, Native Vulkan on Linux)
+
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+// std430 Push Constant Block (128 bytes) matching Vulkan::PushConstantBlock
+layout(push_constant) uniform PushConstants {
+    vec4 eye_pos;                 // [0..15] vec3 eye + pad
+    vec4 camera_dir;              // [16..31] vec3 forward + pad
+    vec4 camera_up;               // [32..47] vec3 up + pad
+    vec4 camera_right;            // [48..63] vec3 right + pad
+
+    vec4 slice_normal;            // [64..79] vec3 normal + pad
+    float slice_distance_um;      // [80..83]
+    uint slice_enabled;           // [84..87]
+    uint slice_cross_section_only;// [88..91]
+    uint color_mode;              // [92..95]
+
+    uint viewport_width;          // [96..99]
+    uint viewport_height;         // [100..103]
+    float ray_step_size_um;       // [104..107]
+    uint max_steps;               // [108..111]
+    float early_termination_alpha;// [112..115]
+    float ai_margin_opacity;      // [116..119]
+    uint enable_ai_overlay;       // [120..123]
+    uint pad0;                    // [124..127]
+} pc;
+
+layout(binding = 0, rgba8) uniform writeonly image2D out_framebuffer;
+layout(binding = 1, r32f) uniform writeonly image2D out_depth;
+
+// 3D Volume texture (log-dB backscatter)
+layout(binding = 2) uniform sampler3D volume_sampler;
+
+// AI Margin Mesh vertex buffer for 3D tumor boundary projection
+struct MarginVertex {
+    vec4 pos_prob; // xyz = position (um), w = tumor_probability [0..1]
+};
+
+layout(std430, binding = 3) readonly buffer MarginMeshSSBO {
+    uint vertex_count;
+    uint pad_mc0, pad_mc1, pad_mc2;
+    MarginVertex vertices[];
+} margin_mesh;
+
+// Volume dimensions uniform buffer
+layout(std140, binding = 4) uniform VolumeInfo {
+    vec4 volume_dim_um; // xyz = size_um, w = max_dim
+    vec4 voxel_pitch_um;// xyz = pitch_um, w = pad
+} vol_info;
+
+// Ray-AABB intersection test
+bool intersect_aabb(vec3 origin, vec3 dir, vec3 box_min, vec3 box_max, out float t_near, out float t_far) {
+    vec3 inv_dir = 1.0 / dir;
+    vec3 t0 = (box_min - origin) * inv_dir;
+    vec3 t1 = (box_max - origin) * inv_dir;
+    vec3 t_min = min(t0, t1);
+    vec3 t_max = max(t0, t1);
+
+    t_near = max(max(t_min.x, t_min.y), t_min.z);
+    t_far  = min(min(t_max.x, t_max.y), t_max.z);
+
+    return t_far >= max(0.0, t_near);
+}
+
+// Digital H&E Pseudocolor Staining Model
+// Maps calibrated log-dB backscatter to virtual histology stains:
+// - Low backscatter (< 25 dB): Interstitial fluid (transparent)
+// - Medium backscatter (25-50 dB): Eosin-rich stroma & collagen (pink)
+// - High backscatter (> 50 dB): Hematoxylin-rich dense cellular nuclei (deep violet)
+vec4 evaluate_digital_he(float db, float depth_um) {
+    if (db < 22.0) {
+        return vec4(0.0);
+    }
+
+    // Depth attenuation compensation (exponential ramp)
+    float depth_gain = 1.0 + (depth_um * 0.0003);
+    float norm_db = clamp((db * depth_gain - 25.0) / 60.0, 0.0, 1.0);
+
+    // Eosin (stroma pink: high R, moderate G, elevated B)
+    vec3 eosin = vec3(0.92, 0.40, 0.70);
+    // Hematoxylin (nuclei violet: moderate R, low G, high B)
+    vec3 hematoxylin = vec3(0.35, 0.15, 0.65);
+
+    vec3 rgb = mix(eosin, hematoxylin, smoothstep(0.35, 0.75, norm_db));
+    float alpha = clamp((norm_db - 0.05) * 1.5, 0.05, 0.95);
+
+    return vec4(rgb, alpha);
+}
+
+void main() {
+    ivec2 pixel_coords = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel_coords.x >= int(pc.viewport_width) || pixel_coords.y >= int(pc.viewport_height)) {
+        return;
+    }
+
+    // Normalized screen coordinates [-1, 1]
+    float u = (2.0 * (float(pixel_coords.x) + 0.5) / float(pc.viewport_width) - 1.0);
+    float v = (1.0 - 2.0 * (float(pixel_coords.y) + 0.5) / float(pc.viewport_height));
+
+    // Orthogonal camera basis ray direction
+    vec3 ray_origin = pc.eye_pos.xyz;
+    vec3 ray_dir = normalize(pc.camera_dir.xyz + pc.camera_right.xyz * u + pc.camera_up.xyz * v);
+
+    // Ray-AABB intersection with volume bounds
+    vec3 box_min = vec3(0.0);
+    vec3 box_max = vol_info.volume_dim_um.xyz;
+
+    float t_near = 0.0;
+    float t_far = 0.0;
+    if (!intersect_aabb(ray_origin, ray_dir, box_min, box_max, t_near, t_far)) {
+        imageStore(out_framebuffer, pixel_coords, vec4(0.08, 0.09, 0.11, 1.0)); // Background
+        imageStore(out_depth, pixel_coords, vec4(1e9, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    t_near = max(0.0, t_near);
+
+    // Slicing plane clipping & planar cross-section
+    if (pc.slice_enabled != 0u) {
+        vec3 n = pc.slice_normal.xyz;
+        float d = pc.slice_distance_um;
+        float denom = dot(n, ray_dir);
+
+        if (pc.slice_cross_section_only != 0u) {
+            // Planar cross-section intersection
+            if (abs(denom) > 1e-6) {
+                float t_plane = (d - dot(n, ray_origin)) / denom;
+                if (t_plane >= t_near && t_plane <= t_far) {
+                    vec3 hit_pt = ray_origin + ray_dir * t_plane;
+                    vec3 tex_coord = hit_pt / vol_info.volume_dim_um.xyz;
+                    float db = texture(volume_sampler, tex_coord).r;
+                    vec4 slice_col = evaluate_digital_he(db, hit_pt.z);
+                    slice_col.a = 1.0;
+                    imageStore(out_framebuffer, pixel_coords, slice_col);
+                    imageStore(out_depth, pixel_coords, vec4(t_plane, 0.0, 0.0, 0.0));
+                    return;
+                }
+            }
+            imageStore(out_framebuffer, pixel_coords, vec4(0.08, 0.09, 0.11, 1.0));
+            imageStore(out_depth, pixel_coords, vec4(1e9, 0.0, 0.0, 0.0));
+            return;
+        } else {
+            // Half-space clipping: traverse only where dot(n, p) <= d
+            if (abs(denom) > 1e-6) {
+                float t_plane = (d - dot(n, ray_origin)) / denom;
+                if (denom > 0.0) {
+                    t_far = min(t_far, t_plane);
+                } else {
+                    t_near = max(t_near, t_plane);
+                }
+                if (t_near >= t_far) {
+                    imageStore(out_framebuffer, pixel_coords, vec4(0.08, 0.09, 0.11, 1.0));
+                    imageStore(out_depth, pixel_coords, vec4(1e9, 0.0, 0.0, 0.0));
+                    return;
+                }
+            } else if (dot(n, ray_origin) > d) {
+                imageStore(out_framebuffer, pixel_coords, vec4(0.08, 0.09, 0.11, 1.0));
+                imageStore(out_depth, pixel_coords, vec4(1e9, 0.0, 0.0, 0.0));
+                return;
+            }
+        }
+    }
+
+    // Front-to-back alpha compositing raymarching loop
+    vec4 accum = vec4(0.0);
+    float hit_depth = 1e9;
+    bool depth_recorded = false;
+
+    float step_size = max(0.5, pc.ray_step_size_um);
+    float t = t_near;
+    uint steps = 0u;
+
+    while (t < t_far && steps < pc.max_steps) {
+        vec3 p = ray_origin + ray_dir * t;
+        vec3 tex_coord = p / vol_info.volume_dim_um.xyz;
+
+        float db = texture(volume_sampler, tex_coord).r;
+        if (db > 22.0) {
+            vec4 sample_col = evaluate_digital_he(db, p.z);
+            if (!depth_recorded && sample_col.a > 0.10) {
+                hit_depth = t;
+                depth_recorded = true;
+            }
+
+            float weight = (1.0 - accum.a) * sample_col.a;
+            accum.rgb += sample_col.rgb * weight;
+            accum.a += weight;
+
+            if (accum.a >= pc.early_termination_alpha) {
+                accum.a = 1.0;
+                break;
+            }
+        }
+
+        t += step_size;
+        steps++;
+    }
+
+    // Blend with viewport background
+    vec3 bg_color = vec3(0.08, 0.09, 0.11);
+    vec3 final_rgb = accum.rgb + bg_color * (1.0 - accum.a);
+
+    imageStore(out_framebuffer, pixel_coords, vec4(final_rgb, 1.0));
+    imageStore(out_depth, pixel_coords, vec4(hit_depth, 0.0, 0.0, 0.0));
+}

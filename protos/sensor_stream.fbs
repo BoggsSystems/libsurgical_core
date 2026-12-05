@@ -1,0 +1,46 @@
+// Sensor Ingestion and Real-Time Stream Data Contracts
+// Namespace: SurgicalCore.Sensors
+
+include "common_types.fbs";
+
+namespace SurgicalCore.Sensors;
+
+enum OpticalMode : uint8 {
+    LC_OCT_INTERFEROMETRY = 0,
+    RCM_EN_FACE = 1,
+    COMBINED_DUAL_BEAM = 2
+}
+
+table RawInterferometryFrame {
+    timestamp: SurgicalCore.Common.TimestampNs;
+    frame_index: uint64;
+    mode: OpticalMode;
+    line_count: uint32;          // e.g. 2048 A-scans
+    pixels_per_line: uint32;     // e.g. 2048 spectral bins
+    bit_depth: uint8;            // 12-bit / 16-bit
+    exposure_time_us: float;
+    sensor_temp_c: float;
+    raw_payload: [uint8];        // Direct DMA buffer payload
+}
+
+table StereoTrackingFrame {
+    timestamp: SurgicalCore.Common.TimestampNs;
+    frame_index: uint64;
+    left_camera_raw: [uint8];
+    right_camera_raw: [uint8];
+    handpiece_pose: SurgicalCore.Common.Vec3d;
+    handpiece_orientation: SurgicalCore.Common.Quaternionf;
+    tracking_confidence: float;  // 0.0 to 1.0
+    detected_landmarks: [SurgicalCore.Common.Vec3f];
+}
+
+table PlumeSpectrometryPacket {
+    timestamp: SurgicalCore.Common.TimestampNs;
+    packet_index: uint64;
+    spectral_bins: [float];
+    lipid_tumor_index: float;    // Real-time tumor vs normal lipid ratio score
+    ablation_depth_warning: bool;
+    plume_flow_rate_lpm: float;  // Smoke evac flow in L/min
+}
+
+root_type RawInterferometryFrame;

@@ -1,0 +1,65 @@
+# CMakeLists.txt for Hardware Abstraction Layer (HAL)
+project(SurgicalHAL CXX)
+
+set(HAL_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include)
+set(HAL_VIRTUAL_DIR ${CMAKE_CURRENT_SOURCE_DIR}/virtual)
+
+set(HAL_SOURCES
+    ${HAL_VIRTUAL_DIR}/virtual_framegrabber.cpp
+    ${HAL_VIRTUAL_DIR}/virtual_fpga_bus.cpp
+    ${HAL_VIRTUAL_DIR}/virtual_stereo_camera.cpp
+    ${HAL_VIRTUAL_DIR}/vhal_factory.cpp
+)
+
+set(HAL_HEADERS
+    ${HAL_INCLUDE_DIR}/framegrabber_interface.hpp
+    ${HAL_INCLUDE_DIR}/fpga_bus_interface.hpp
+    ${HAL_INCLUDE_DIR}/galvo_frame_packer.hpp
+    ${HAL_INCLUDE_DIR}/stereo_camera_interface.hpp
+    ${HAL_VIRTUAL_DIR}/lockfree_ring_buffer.hpp
+    ${HAL_VIRTUAL_DIR}/virtual_framegrabber.hpp
+    ${HAL_VIRTUAL_DIR}/virtual_fpga_bus.hpp
+    ${HAL_VIRTUAL_DIR}/virtual_stereo_camera.hpp
+    ${HAL_VIRTUAL_DIR}/vhal_factory.hpp
+)
+
+find_package(verilator QUIET)
+if(verilator_FOUND)
+    message(STATUS "Verilator found. Enabling cycle-accurate VerilatorFPGABus backend.")
+    set(HAL_VERILATOR_DIR ${CMAKE_CURRENT_SOURCE_DIR}/verilator)
+    list(APPEND HAL_SOURCES ${HAL_VERILATOR_DIR}/verilator_fpga_bus.cpp)
+    list(APPEND HAL_HEADERS ${HAL_VERILATOR_DIR}/verilator_fpga_bus.hpp)
+endif()
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(HAL_LINUX_DIR ${CMAKE_CURRENT_SOURCE_DIR}/linux)
+    set(HAL_DRIVER_DIR ${CMAKE_CURRENT_SOURCE_DIR}/linux_driver)
+    list(APPEND HAL_SOURCES ${HAL_LINUX_DIR}/linux_fpga_bus.cpp)
+    list(APPEND HAL_HEADERS ${HAL_LINUX_DIR}/linux_fpga_bus.hpp ${HAL_DRIVER_DIR}/surgical_fpga_uapi.h)
+endif()
+
+add_library(surgical_hal STATIC ${HAL_SOURCES} ${HAL_HEADERS})
+target_include_directories(surgical_hal PUBLIC 
+    ${HAL_INCLUDE_DIR} 
+    ${HAL_VIRTUAL_DIR}
+    $<$<BOOL:${verilator_FOUND}>:${CMAKE_CURRENT_SOURCE_DIR}/verilator>
+    $<$<PLATFORM_ID:Linux>:${CMAKE_CURRENT_SOURCE_DIR}/linux>
+    $<$<PLATFORM_ID:Linux>:${CMAKE_CURRENT_SOURCE_DIR}/linux_driver>
+)
+
+if(verilator_FOUND)
+    set(RTL_DIR ${CMAKE_SOURCE_DIR}/hardware/rtl)
+    verilate(surgical_hal
+        PREFIX Vsc_fpga_top
+        TOP_MODULE sc_fpga_top
+        SOURCES
+            ${RTL_DIR}/sc_pkg.sv
+            ${RTL_DIR}/sc_galvo_fifo.sv
+            ${RTL_DIR}/sc_safety_saf01.sv
+            ${RTL_DIR}/sc_pacer_20khz.sv
+            ${RTL_DIR}/sc_xy2_100_phy.sv
+            ${RTL_DIR}/sc_reg_axi_lite.sv
+            ${RTL_DIR}/sc_fpga_top.sv
+    )
+    target_compile_definitions(surgical_hal PUBLIC SURGICAL_CORE_HAS_VERILATOR=1)
+endif()

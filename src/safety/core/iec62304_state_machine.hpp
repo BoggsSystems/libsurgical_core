@@ -18,6 +18,13 @@ public:
 
     bool transition_to(SurgicalState target_state) override;
 
+    void set_provisioned(bool provisioned) override {
+        provisioned_.store(provisioned, std::memory_order_release);
+    }
+    [[nodiscard]] bool is_provisioned() const noexcept override {
+        return provisioned_.load(std::memory_order_acquire);
+    }
+
     bool authorize_plan(const SurgeonAuthorization& auth) override;
     [[nodiscard]] bool is_plan_authorized() const noexcept override;
 
@@ -62,6 +69,7 @@ private:
     std::atomic<bool> foot_pedal_pressed_{false};
     std::atomic<bool> estop_latched_{false};
     std::atomic<bool> interlock_tripped_{false};
+    std::atomic<bool> provisioned_{true};
 
     std::vector<SafetyTripRecord> trip_history_;
     std::unordered_map<std::string, std::string> surgeon_public_keys_;

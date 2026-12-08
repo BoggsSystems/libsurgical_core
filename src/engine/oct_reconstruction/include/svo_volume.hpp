@@ -3,8 +3,11 @@
 #include <vector>
 #include <cstdint>
 #include <cstddef>
+#include <cstring>
 #include <stdexcept>
 #include <algorithm>
+#include <string>
+#include <unordered_map>
 
 namespace SurgicalCore::Reconstruction {
 
@@ -56,16 +59,22 @@ public:
         return voxels_[index(x, y, z)];
     }
 
-    // Insert an entire reconstructed 2D B-scan slice at Y-index
-    void insert_b_scan(uint32_t y, const float* slice_data, size_t count) {
+    // Insert an entire reconstructed 2D B-scan slice at Y-index (contiguous DMA layout)
+    void insert_b_scan(uint32_t y, const float* slice_data, size_t count) noexcept {
         if (y >= height_ || !slice_data) return;
         const size_t expected = static_cast<size_t>(width_) * depth_;
         const size_t to_copy = std::min(count, expected);
-        for (size_t i = 0; i < to_copy; ++i) {
-            const uint32_t z = static_cast<uint32_t>(i / width_);
-            const uint32_t x = static_cast<uint32_t>(i % width_);
-            voxels_[index(x, y, z)] = slice_data[i];
-        }
+        std::memcpy(voxels_.data() + (static_cast<size_t>(y) * expected), slice_data, to_copy * sizeof(float));
+    }
+
+    // Insert a contiguous 3D rolling slab starting at start_y with zero per-voxel index arithmetic
+    void insert_slab(uint32_t start_y, uint32_t num_slices, const float* slab_data, size_t count) noexcept {
+        if (start_y >= height_ || num_slices == 0 || !slab_data) return;
+        const uint32_t clamped_slices = std::min(num_slices, height_ - start_y);
+        const size_t slice_stride = static_cast<size_t>(width_) * depth_;
+        const size_t max_floats = static_cast<size_t>(clamped_slices) * slice_stride;
+        const size_t to_copy = std::min(count, max_floats);
+        std::memcpy(voxels_.data() + (static_cast<size_t>(start_y) * slice_stride), slab_data, to_copy * sizeof(float));
     }
 
     // Extract horizontal en-face optical slice at depth Z
@@ -79,12 +88,52 @@ public:
         }
     }
 
+    // Optional named auxiliary channels (e.g., PS-OCT birefringence retardance, speckle-variance flow)
+    void ensure_channel(const std::string& name, float default_value = 0.0f) {
+        auto [it, inserted] = aux_channels_.try_emplace(name);
+        if (inserted) {
+            it->second.assign(voxels_.size(), default_value);
+        }
+    }
+
+    [[nodiscard]] bool has_channel(const std::string& name) const noexcept {
+        return aux_channels_.find(name) != aux_channels_.end();
+    }
+
+    void set_channel_voxel(const std::string& name, uint32_t x, uint32_t y, uint32_t z, float val) noexcept {
+        auto it = aux_channels_.find(name);
+        if (it == aux_channels_.end()) return;
+        if (in_bounds(static_cast<int32_t>(x), static_cast<int32_t>(y), static_cast<int32_t>(z))) {
+            it->second[index(x, y, z)] = val;
+        }
+    }
+
+    [[nodiscard]] float get_channel_voxel(const std::string& name, uint32_t x, uint32_t y, uint32_t z) const noexcept {
+        auto it = aux_channels_.find(name);
+        if (it == aux_channels_.end()) return 0.0f;
+        if (!in_bounds(static_cast<int32_t>(x), static_cast<int32_t>(y), static_cast<int32_t>(z))) {
+            return 0.0f;
+        }
+        return it->second[index(x, y, z)];
+    }
+
+    [[nodiscard]] const std::vector<float>* channel_data(const std::string& name) const noexcept {
+        auto it = aux_channels_.find(name);
+        return (it != aux_channels_.end()) ? &it->second : nullptr;
+    }
+
+    [[nodiscard]] std::vector<float>* channel_data(const std::string& name) noexcept {
+        auto it = aux_channels_.find(name);
+        return (it != aux_channels_.end()) ? &it->second : nullptr;
+    }
+
 private:
     uint32_t width_;
     uint32_t height_;
     uint32_t depth_;
     Vec3f pitch_um_;
     std::vector<float> voxels_;
+    std::unordered_map<std::string, std::vector<float>> aux_channels_;
 };
 
 } // namespace SurgicalCore::Reconstruction

@@ -1,3 +1,6 @@
+pub const DEFAULT_REPORT_LOINC_CODE: &str = "11526-1";
+pub const DEFAULT_PROCEDURE_SNOMED_CODE: &str = "387713003";
+
 pub struct FhirStageReport {
     pub patient_id: String,
     pub surgeon_id: String,
@@ -6,11 +9,29 @@ pub struct FhirStageReport {
     pub laser_energy_joules: f32,
     pub ablation_depth_mm: f32,
     pub timestamp_utc: String,
+    pub procedure_snomed_code: Option<String>,
+    pub report_loinc_code: Option<String>,
 }
 
 impl FhirStageReport {
+    pub fn effective_loinc_code(&self) -> &str {
+        match self.report_loinc_code.as_deref() {
+            Some(code) if !code.trim().is_empty() => code,
+            _ => DEFAULT_REPORT_LOINC_CODE,
+        }
+    }
+
+    pub fn effective_snomed_code(&self) -> &str {
+        match self.procedure_snomed_code.as_deref() {
+            Some(code) if !code.trim().is_empty() => code,
+            _ => DEFAULT_PROCEDURE_SNOMED_CODE,
+        }
+    }
+
     /// Serializes a compliant HL7 FHIR Release 4 DiagnosticReport bundle in JSON format.
     pub fn to_fhir_json(&self) -> String {
+        let loinc_code = self.effective_loinc_code();
+        let snomed_code = self.effective_snomed_code();
         let mut s = String::with_capacity(2048);
         s.push_str("{\n");
         s.push_str("  \"resourceType\": \"DiagnosticReport\",\n");
@@ -25,8 +46,8 @@ impl FhirStageReport {
         s.push_str("  \"code\": {\n");
         s.push_str("    \"coding\": [\n      {\n");
         s.push_str("        \"system\": \"http://loinc.org\",\n");
-        s.push_str("        \"code\": \"74043-1\",\n");
-        s.push_str("        \"display\": \"Surgical margin status in excision specimen\"\n");
+        s.push_str(&format!("        \"code\": \"{}\",\n", loinc_code));
+        s.push_str("        \"display\": \"Pathology study\"\n");
         s.push_str("      }\n    ],\n");
         s.push_str("    \"text\": \"SurgicalCore Real-Time Optical Margin Clearance Analysis\"\n");
         s.push_str("  },\n");
@@ -46,7 +67,10 @@ impl FhirStageReport {
         s.push_str(&format!("      \"id\": \"margin-observation-{}\",\n", self.stage_index));
         s.push_str("      \"status\": \"final\",\n");
         s.push_str("      \"code\": {\n");
-        s.push_str("        \"coding\": [{\"system\": \"http://loinc.org\", \"code\": \"74043-1\", \"display\": \"Margin Clearance Percentage\"}]\n");
+        s.push_str(&format!(
+            "        \"coding\": [{{\"system\": \"http://loinc.org\", \"code\": \"{}\", \"display\": \"Margin Clearance Percentage\"}}]\n",
+            loinc_code
+        ));
         s.push_str("      },\n");
         s.push_str(&format!("      \"valueQuantity\": {{\"value\": {:.2}, \"unit\": \"%\", \"system\": \"http://unitsofmeasure.org\", \"code\": \"%\"}}\n", self.margin_clearance_percent));
         s.push_str("    },\n");
@@ -55,7 +79,10 @@ impl FhirStageReport {
         s.push_str(&format!("      \"id\": \"ablation-procedure-{}\",\n", self.stage_index));
         s.push_str("      \"status\": \"completed\",\n");
         s.push_str("      \"code\": {\n");
-        s.push_str("        \"coding\": [{\"system\": \"http://snomed.info/sct\", \"code\": \"108022006\", \"display\": \"Optical margin-guided surgical excision\"}]\n");
+        s.push_str(&format!(
+            "        \"coding\": [{{\"system\": \"http://snomed.info/sct\", \"code\": \"{}\", \"display\": \"Surgical procedure\"}}]\n",
+            snomed_code
+        ));
         s.push_str("      },\n");
         s.push_str(&format!("      \"note\": [{{\"text\": \"Laser Energy: {:.2} J, Ablation Depth: {:.3} mm\"}}]\n", self.laser_energy_joules, self.ablation_depth_mm));
         s.push_str("    }\n");

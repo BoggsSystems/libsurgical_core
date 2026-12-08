@@ -22,6 +22,30 @@ public:
 
     virtual bool save_calibration_record(const GalvoCalibrationRecord& record) = 0;
     virtual std::vector<GalvoCalibrationRecord> get_calibration_history() = 0;
+
+    virtual bool save_indication_packet(const std::string& cart_id, const std::string& packet_json) {
+        (void)cart_id;
+        (void)packet_json;
+        return false;
+    }
+    virtual bool load_indication_packet(const std::string& cart_id, std::string& out_packet_json) const {
+        (void)cart_id;
+        (void)out_packet_json;
+        return false;
+    }
+    virtual bool clear_indication_packet(const std::string& cart_id) {
+        (void)cart_id;
+        return false;
+    }
+    virtual bool save_commissioned_state(const std::string& cart_id, bool commissioned) {
+        (void)cart_id;
+        (void)commissioned;
+        return false;
+    }
+    [[nodiscard]] virtual bool is_commissioned(const std::string& cart_id) const {
+        (void)cart_id;
+        return false;
+    }
 };
 
 // 2. FDA 21 CFR Part 11 Append-Only Audit Logger Interface

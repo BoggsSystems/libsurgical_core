@@ -78,7 +78,7 @@ Rectangle {
                         }
                         Column {
                             Text {
-                                text: "Dr. Sarah Lin, MD, FACMS"
+                                text: "Dr. Sarah Lin, MD, FACS"
                                 color: "#f8fafc"
                                 font.bold: true
                                 font.pixelSize: 15

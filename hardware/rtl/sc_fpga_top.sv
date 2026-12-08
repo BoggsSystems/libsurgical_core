@@ -1,4 +1,4 @@
-// SmartMohs FPGA Top-Level (Vivado Synthesis + Verilator C++ Harness)
+// SurgicalCore FPGA Top-Level (Vivado Synthesis + Verilator C++ Harness)
 // Integrates BAR0 AXI4-Lite registers, 64-bit Galvo FIFO, 20 kHz pacer,
 // 2 MHz XY2-100 PHY (GLV-01), and SAF-01 hardware safety interlock.
 
@@ -7,7 +7,9 @@ module sc_fpga_top
 #(
     parameter int unsigned PACER_CYCLES_P      = PACER_CYCLES,
     parameter int unsigned XY2_HALF_BIT_P      = XY2_HALF_BIT_CYCLES,
-    parameter int unsigned WATCHDOG_CYCLES_P   = WATCHDOG_CYCLES
+    parameter int unsigned WATCHDOG_CYCLES_P   = WATCHDOG_CYCLES,
+    parameter int unsigned HIFU_HALF_BIT_P     = 2,
+    parameter int unsigned CANFD_BIT_CYCLES_P  = 2
 ) (
     input  logic        clk,
     input  logic        rst_n,
@@ -45,17 +47,56 @@ module sc_fpga_top
     output logic        xy2_chy_o,
     input  logic        xy2_status_rx_i,
 
-    // 1030 nm Laser & 24V Shutter Actuators (SAF-01)
+    // 1030 nm Laser & 24V Shutter Actuators (SAF-01 / PHY 0)
     output logic        laser_gate_o,
     output logic [15:0] laser_power_dac_o,
-    output logic        shutter_24v_en_o
+    output logic        shutter_24v_en_o,
+
+    // Multi-Modal Physiological Sync Input (default 1'b1 for legacy testbenches)
+    input  logic        ecg_rwave_ok_i = 1'b1,
+
+    // PHY 1: Phased-Array HIFU SPI + RF Gate + Crowbar
+    output logic        hifu_spi_cs_n_o,
+    output logic        hifu_spi_sclk_o,
+    output logic        hifu_spi_mosi_o,
+    output logic        hifu_rf_gate_o,
+    output logic        hifu_crowbar_n_o,
+
+    // PHY 2: Robotic Servo CAN-FD + 24V Fail-Safe Brake
+    output logic        canfd_tx_o,
+    output logic        robot_brake_release_24v_o,
+    output logic [47:0] servo_velocity_cmd_o,
+
+    // PHY 3: 3-Axis Piezo Micro-Stage DACs
+    output logic        piezo_gate_o,
+    output logic [15:0] piezo_dac_a_o,
+    output logic [15:0] piezo_dac_b_o,
+    output logic [15:0] piezo_dac_c_o,
+
+    // PHY 4: Cardiac ECG-Gated IRE High-Voltage Pulser
+    output logic        ire_hv_pulse_o,
+    output logic [15:0] ire_electrode_mask_o,
+    output logic [15:0] ire_hv_dac_o,
+
+    // PHY 5: Fluidics Irrigation/Suction PWMs
+    output logic        fluidics_gate_o,
+    output logic [15:0] fluidics_pwm_a_o,
+    output logic [15:0] fluidics_pwm_b_o,
+    output logic [15:0] fluidics_pwm_c_o
 );
 
     logic             arm_req;
     logic             laser_en_req;
     logic             reset_interlock;
     logic             watchdog_kick;
+    logic             parity_check_en;
+    logic             underrun_check_en;
     logic [31:0]      motion_disp_sw;
+    logic [31:0]      motion_limit_um;
+    logic [31:0]      min_sdf_um;
+    logic [31:0]      safety_floor_um;
+    logic [31:0]      pacer_cycles_cfg;
+    logic [31:0]      active_phy_mask;
 
     logic             fifo_flush;
     logic             fifo_push_valid;
@@ -70,10 +111,20 @@ module sc_fpga_top
     logic [31:0]      fifo_tail;
     logic [31:0]      fifo_depth;
 
+    logic             pacer_attempt;
+    logic             pacer_idle_tick;
+    logic             fifo_underrun_err;
+    logic             frame_parity_err;
+    logic             ire_pulse_attempt;
+    logic             ecg_window_err;
+
     logic             interlock_ok;
     shutter_state_t   shutter_state;
+    aom_rf_state_t    aom_rf_state;
     interlock_cause_t latched_cause;
     logic             laser_gate_allow;
+    logic [31:0]      fault_clk_delta;
+    logic             any_actuation_active;
 
     logic             xy2_start;
     logic [2:0]       xy2_ctrl;
@@ -82,8 +133,39 @@ module sc_fpga_top
     logic             xy2_busy;
     logic             galvo_err;
 
+    logic             pacer_unused_xy2_start;
+    logic [2:0]       pacer_unused_xy2_ctrl;
+    logic [15:0]      pacer_unused_xy2_x;
+    logic [15:0]      pacer_unused_xy2_y;
+    logic             pacer_unused_laser_gate;
+    logic [15:0]      pacer_unused_power_dac;
+
+    logic             hifu_start;
+    logic             hifu_gate;
+    logic [15:0]      hifu_ch_a;
+    logic [15:0]      hifu_ch_b;
+    logic [15:0]      hifu_ch_c;
+    logic             hifu_busy;
+
+    logic             canfd_start;
+    logic             canfd_gate;
+    logic [2:0]       canfd_submode;
+    logic [15:0]      canfd_ch_a;
+    logic [15:0]      canfd_ch_b;
+    logic [15:0]      canfd_ch_c;
+    logic             canfd_busy;
+
+    logic             ire_start;
+    logic             ire_gate;
+    logic [15:0]      ire_ch_a;
+    logic [15:0]      ire_ch_b;
+    logic [15:0]      ire_ch_c;
+
     logic [31:0]      energy_delivered_uj;
     logic [31:0]      vaporized_voxels;
+
+    assign any_actuation_active = laser_gate_o || hifu_rf_gate_o || ire_hv_pulse_o ||
+                                  piezo_gate_o || fluidics_gate_o;
 
     sc_reg_axi_lite u_reg_axi (
         .clk                   (clk),
@@ -109,13 +191,21 @@ module sc_fpga_top
         .laser_en_req_o        (laser_en_req),
         .reset_interlock_o     (reset_interlock),
         .watchdog_kick_o       (watchdog_kick),
+        .parity_check_en_o     (parity_check_en),
+        .underrun_check_en_o   (underrun_check_en),
         .motion_disp_sw_o      (motion_disp_sw),
+        .motion_limit_um_o     (motion_limit_um),
+        .min_sdf_um_o          (min_sdf_um),
+        .safety_floor_um_o     (safety_floor_um),
+        .pacer_cycles_o        (pacer_cycles_cfg),
+        .active_phy_mask_o     (active_phy_mask),
         .fifo_flush_o          (fifo_flush),
         .fifo_push_valid_o     (fifo_push_valid),
         .fifo_push_data_o      (fifo_push_data),
         .interlock_ok_i        (interlock_ok),
-        .laser_active_i        (laser_gate_o),
+        .laser_active_i        (any_actuation_active),
         .shutter_state_i       (shutter_state),
+        .aom_rf_state_i        (aom_rf_state),
         .latched_cause_i       (latched_cause),
         .estop_closed_ok_i     (estop_closed_ok_i),
         .fifo_empty_i          (fifo_empty),
@@ -125,7 +215,8 @@ module sc_fpga_top
         .fifo_depth_i          (fifo_depth),
         .crater_depth_um_i     (32'd0),
         .energy_delivered_uj_i (energy_delivered_uj),
-        .vaporized_voxels_i    (vaporized_voxels)
+        .vaporized_voxels_i    (vaporized_voxels),
+        .fault_clk_delta_i     (fault_clk_delta)
     );
 
     sc_galvo_fifo #(
@@ -156,17 +247,69 @@ module sc_fpga_top
         .arm_req_i             (arm_req),
         .interlock_ok_i        (interlock_ok),
         .laser_gate_allow_i    (laser_gate_allow),
+        .pacer_cycles_i        (pacer_cycles_cfg),
+        .underrun_check_en_i   (underrun_check_en),
+        .parity_err_suppress_i (frame_parity_err),
         .fifo_valid_i          (fifo_pop_valid),
         .fifo_frame_i          (galvo_frame_t'(fifo_pop_data)),
         .fifo_pop_o            (fifo_pop_ready),
-        .xy2_start_o           (xy2_start),
-        .xy2_ctrl_o            (xy2_ctrl),
-        .xy2_x_o               (xy2_x),
-        .xy2_y_o               (xy2_y),
-        .laser_gate_o          (laser_gate_o),
-        .power_dac_o           (laser_power_dac_o),
+        .pacer_attempt_o       (pacer_attempt),
+        .pacer_idle_tick_o     (pacer_idle_tick),
+        .fifo_underrun_err_o   (fifo_underrun_err),
+        .xy2_start_o           (pacer_unused_xy2_start),
+        .xy2_ctrl_o            (pacer_unused_xy2_ctrl),
+        .xy2_x_o               (pacer_unused_xy2_x),
+        .xy2_y_o               (pacer_unused_xy2_y),
+        .laser_gate_o          (pacer_unused_laser_gate),
+        .power_dac_o           (pacer_unused_power_dac),
         .energy_delivered_uj_o (energy_delivered_uj),
         .vaporized_voxels_o    (vaporized_voxels)
+    );
+
+    sc_actuator_demux u_demux (
+        .clk                 (clk),
+        .rst_n               (rst_n),
+        .arm_req_i           (arm_req),
+        .interlock_ok_i      (interlock_ok),
+        .actuation_allow_i   (laser_gate_allow),
+        .parity_check_en_i   (parity_check_en),
+        .active_phy_mask_i   (active_phy_mask),
+        .pacer_attempt_i     (pacer_attempt),
+        .fifo_pop_i          (fifo_pop_ready),
+        .fifo_data_i         (fifo_pop_data),
+        .pacer_idle_tick_i   (pacer_idle_tick),
+        .frame_parity_err_o  (frame_parity_err),
+        .ire_pulse_attempt_o (ire_pulse_attempt),
+        .xy2_start_o         (xy2_start),
+        .xy2_ctrl_o          (xy2_ctrl),
+        .xy2_x_o             (xy2_x),
+        .xy2_y_o             (xy2_y),
+        .laser_gate_o        (laser_gate_o),
+        .laser_power_dac_o   (laser_power_dac_o),
+        .hifu_start_o        (hifu_start),
+        .hifu_gate_o         (hifu_gate),
+        .hifu_ch_a_o         (hifu_ch_a),
+        .hifu_ch_b_o         (hifu_ch_b),
+        .hifu_ch_c_o         (hifu_ch_c),
+        .canfd_start_o       (canfd_start),
+        .canfd_gate_o        (canfd_gate),
+        .canfd_submode_o     (canfd_submode),
+        .canfd_ch_a_o        (canfd_ch_a),
+        .canfd_ch_b_o        (canfd_ch_b),
+        .canfd_ch_c_o        (canfd_ch_c),
+        .piezo_gate_o        (piezo_gate_o),
+        .piezo_dac_a_o       (piezo_dac_a_o),
+        .piezo_dac_b_o       (piezo_dac_b_o),
+        .piezo_dac_c_o       (piezo_dac_c_o),
+        .ire_start_o         (ire_start),
+        .ire_gate_o          (ire_gate),
+        .ire_ch_a_o          (ire_ch_a),
+        .ire_ch_b_o          (ire_ch_b),
+        .ire_ch_c_o          (ire_ch_c),
+        .fluidics_gate_o     (fluidics_gate_o),
+        .fluidics_pwm_a_o    (fluidics_pwm_a_o),
+        .fluidics_pwm_b_o    (fluidics_pwm_b_o),
+        .fluidics_pwm_c_o    (fluidics_pwm_c_o)
     );
 
     sc_xy2_100_phy #(
@@ -187,6 +330,66 @@ module sc_fpga_top
         .galvo_err_o (galvo_err)
     );
 
+    sc_hifu_spi_phy #(
+        .HALF_BIT_CYCLES (HIFU_HALF_BIT_P)
+    ) u_hifu_phy (
+        .clk               (clk),
+        .rst_n             (rst_n),
+        .start_i           (hifu_start),
+        .gate_i            (hifu_gate),
+        .ch_a_i            (hifu_ch_a),
+        .ch_b_i            (hifu_ch_b),
+        .ch_c_i            (hifu_ch_c),
+        .interlock_ok_i    (interlock_ok),
+        .actuation_allow_i (laser_gate_allow),
+        .idle_clear_i      (pacer_idle_tick),
+        .busy_o            (hifu_busy),
+        .hifu_spi_cs_n_o   (hifu_spi_cs_n_o),
+        .hifu_spi_sclk_o   (hifu_spi_sclk_o),
+        .hifu_spi_mosi_o   (hifu_spi_mosi_o),
+        .hifu_rf_gate_o    (hifu_rf_gate_o),
+        .hifu_crowbar_n_o  (hifu_crowbar_n_o)
+    );
+
+    sc_robot_canfd_phy #(
+        .BIT_CYCLES (CANFD_BIT_CYCLES_P)
+    ) u_canfd_phy (
+        .clk                       (clk),
+        .rst_n                     (rst_n),
+        .start_i                   (canfd_start),
+        .gate_i                    (canfd_gate),
+        .submode_i                 (canfd_submode),
+        .ch_a_i                    (canfd_ch_a),
+        .ch_b_i                    (canfd_ch_b),
+        .ch_c_i                    (canfd_ch_c),
+        .arm_req_i                 (arm_req),
+        .interlock_ok_i            (interlock_ok),
+        .idle_clear_i              (pacer_idle_tick),
+        .busy_o                    (canfd_busy),
+        .canfd_tx_o                (canfd_tx_o),
+        .robot_brake_release_24v_o (robot_brake_release_24v_o),
+        .servo_velocity_cmd_o      (servo_velocity_cmd_o)
+    );
+
+    sc_ire_hv_phy u_ire_phy (
+        .clk                   (clk),
+        .rst_n                 (rst_n),
+        .pulse_attempt_i       (ire_pulse_attempt),
+        .start_i               (ire_start),
+        .gate_i                (ire_gate),
+        .ch_a_i                (ire_ch_a),
+        .ch_b_i                (ire_ch_b),
+        .ch_c_i                (ire_ch_c),
+        .interlock_ok_i        (interlock_ok),
+        .actuation_allow_i     (laser_gate_allow),
+        .ecg_rwave_window_ok_i (ecg_rwave_ok_i),
+        .idle_clear_i          (pacer_idle_tick),
+        .ire_hv_pulse_o        (ire_hv_pulse_o),
+        .ire_electrode_mask_o  (ire_electrode_mask_o),
+        .ire_hv_dac_o          (ire_hv_dac_o),
+        .ecg_window_err_o      (ecg_window_err)
+    );
+
     sc_safety_saf01 u_safety (
         .clk                     (clk),
         .rst_n                   (rst_n),
@@ -200,12 +403,21 @@ module sc_fpga_top
         .fiber_ok_i              (fiber_ok_i),
         .foot_pedal_i            (foot_pedal_i),
         .motion_disp_um_i        (motion_disp_sw),
+        .motion_limit_um_i       (motion_limit_um),
         .galvo_pos_err_i         (galvo_err),
+        .shutter_closed_sensor_i (!shutter_24v_en_o),
+        .min_sdf_um_i            (min_sdf_um),
+        .safety_floor_um_i       (safety_floor_um),
+        .frame_parity_err_i      (frame_parity_err),
+        .fifo_underrun_err_i     (fifo_underrun_err),
+        .ecg_window_err_i        (ecg_window_err),
         .interlock_ok_o          (interlock_ok),
         .shutter_state_o         (shutter_state),
+        .aom_rf_state_o          (aom_rf_state),
         .latched_cause_o         (latched_cause),
         .laser_gate_allow_o      (laser_gate_allow),
-        .shutter_24v_en_o        (shutter_24v_en_o)
+        .shutter_24v_en_o        (shutter_24v_en_o),
+        .fault_clk_delta_o       (fault_clk_delta)
     );
 
 endmodule : sc_fpga_top

@@ -52,7 +52,19 @@ private:
     std::unique_ptr<DepthProfiler> depth_profiler_;
     std::unique_ptr<MarginClearanceCalculator> clearance_calc_;
 
+    // Pre-allocated scratch buffers eliminating per-patch heap allocations in <20 ms loop
+    std::vector<float> scratch_probs_;
+    std::vector<TissueClass> scratch_classes_;
+    std::vector<float> axial_expected_atten_;
+    std::vector<float> axial_depth_weight_;
+
     bool initialize_backend();
+    void infer_patch_into_buffers(
+        const Reconstruction::SVOVolume& volume,
+        uint32_t origin_x, uint32_t origin_y, uint32_t origin_z,
+        float* out_probs,
+        TissueClass* out_classes
+    );
     void infer_patch_neural(
         const Reconstruction::SVOVolume& volume,
         uint32_t origin_x, uint32_t origin_y, uint32_t origin_z,

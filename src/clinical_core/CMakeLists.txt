@@ -1,13 +1,14 @@
 # CMakeLists.txt for Rust Clinical Core (surgical_clinical)
 project(SurgicalClinicalCore LANGUAGES CXX)
 
-set(RUST_OUTPUT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/target/release")
+set(RUST_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/rust_target")
+set(RUST_OUTPUT_DIR "${RUST_TARGET_DIR}/release")
 set(RUST_LIB_PATH "${RUST_OUTPUT_DIR}/libsurgical_clinical.a")
 
-# Build Rust static library via Cargo
+# Build Rust static library via Cargo (per-build target dir avoids macOS/Linux mount collisions)
 add_custom_command(
     OUTPUT ${RUST_LIB_PATH}
-    COMMAND cargo build --release
+    COMMAND ${CMAKE_COMMAND} -E env CARGO_TARGET_DIR=${RUST_TARGET_DIR} cargo build --release
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
     DEPENDS
         ${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml

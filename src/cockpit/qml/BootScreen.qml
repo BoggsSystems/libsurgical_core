@@ -7,25 +7,15 @@ Rectangle {
     color: "#020617"
 
     property var workflowViewModel: (typeof workflowVM !== "undefined") ? workflowVM : null
+    property var safetyViewModel: (typeof safetyVM !== "undefined") ? safetyVM : null
 
-    property int testStep: 0
-    property bool testsComplete: (workflowViewModel && workflowViewModel.postSelfTestPassed)
+    property bool fpgaOk: safetyViewModel ? safetyViewModel.fpgaMagicVerified : false
+    property bool estopOk: safetyViewModel ? safetyViewModel.estopClosedOk : false
+    property bool postChecksOk: fpgaOk && estopOk
 
-    Timer {
-        id: bootTimer
-        interval: 350
-        repeat: true
-        running: true
-        onTriggered: {
-            if (testStep < 5) {
-                testStep++
-            } else {
-                running = false
-                if (workflowViewModel) {
-                    workflowViewModel.runHardwareSelfTest()
-                }
-            }
-        }
+    Component.onCompleted: {
+        if (safetyViewModel) safetyViewModel.runHardwarePost();
+        if (workflowViewModel) workflowViewModel.runHardwareSelfTest();
     }
 
     ColumnLayout {
@@ -45,7 +35,7 @@ Rectangle {
                 }
                 Text {
                     anchors.centerIn: parent
-                    text: "SM"
+                    text: workflowViewModel ? workflowViewModel.indicationBadge : "SC"
                     font.pixelSize: 24
                     font.bold: true
                     color: "white"
@@ -53,7 +43,7 @@ Rectangle {
             }
             Column {
                 Text {
-                    text: "SURGICAL CORE WORKSTATION"
+                    text: workflowViewModel ? workflowViewModel.indicationTitle : "SURGICAL CORE WORKSTATION"
                     font.pixelSize: 22
                     font.bold: true
                     color: "#f8fafc"
@@ -71,7 +61,7 @@ Rectangle {
         // Diagnostic Checklist Card
         Rectangle {
             Layout.fillWidth: true
-            height: 380
+            height: 310
             color: "#0f172a"
             radius: 12
             border.color: "#1e293b"
@@ -79,8 +69,8 @@ Rectangle {
 
             ColumnLayout {
                 anchors.fill: parent
-                anchors.margins: 28
-                spacing: 18
+                anchors.margins: 22
+                spacing: 12
 
                 Text {
                     text: "HARDWARE SUBSYSTEM INITIALIZATION & BUS ARBITRATION"
@@ -90,81 +80,88 @@ Rectangle {
                     font.letterSpacing: 1.5
                 }
 
-                // Check 1: PCIe Bus
+                // Check 1: FPGA PCIe BAR0 Magic & Firmware
                 RowLayout {
                     spacing: 12
                     CockpitIcon {
-                        name: testStep >= 1 ? "check" : "dot"
-                        color: testStep >= 1 ? "#10b981" : "#64748b"
+                        name: root.fpgaOk ? "check" : "dot"
+                        color: root.fpgaOk ? "#10b981" : "#ef4444"
                         size: 16
                     }
                     Text {
-                        text: "Virtual FPGA PCIe Gen4 Direct Memory Access (DMA): 50 Gbps Ring Buffer Allocated"
-                        color: testStep >= 1 ? "#f8fafc" : "#64748b"
+                        text: "FPGA PCIe BAR0 Bus (REG_MAGIC_ID): " +
+                              (safetyViewModel ? (safetyViewModel.fpgaMagicString + " | Firmware " + safetyViewModel.firmwareVersionString) : "UNVERIFIED")
+                        color: root.fpgaOk ? "#f8fafc" : "#fca5a5"
                         font.pixelSize: 13
                         font.family: "Menlo, Courier, monospace"
                     }
                 }
 
-                // Check 2: Swept-Source Laser
+                // Check 2: Hardware E-Stop Loop
                 RowLayout {
                     spacing: 12
                     CockpitIcon {
-                        name: testStep >= 2 ? "check" : "dot"
-                        color: testStep >= 2 ? "#10b981" : "#64748b"
+                        name: root.estopOk ? "check" : "dot"
+                        color: root.estopOk ? "#10b981" : "#ef4444"
                         size: 16
                     }
                     Text {
-                        text: "Swept-Source Laser Engine (1310 nm @ 200 kHz A-Scan Rate): PHASE LOCKED"
-                        color: testStep >= 2 ? "#f8fafc" : "#64748b"
+                        text: "Hardware E-Stop Safety Loop (REG_ESTOP_STATE): " +
+                              (root.estopOk ? "CLOSED_OK (CONTINUITY VERIFIED)" : "OPEN_FAULT (LATCHED)")
+                        color: root.estopOk ? "#f8fafc" : "#fca5a5"
                         font.pixelSize: 13
                         font.family: "Menlo, Courier, monospace"
                     }
                 }
 
-                // Check 3: Galvo Scanners
+                // Check 3: Galvo FIFO & Scanhead
                 RowLayout {
                     spacing: 12
                     CockpitIcon {
-                        name: testStep >= 3 ? "check" : "dot"
-                        color: testStep >= 3 ? "#10b981" : "#64748b"
+                        name: root.fpgaOk ? "check" : "dot"
+                        color: root.fpgaOk ? "#10b981" : "#64748b"
                         size: 16
                     }
                     Text {
-                        text: "XY Dual Galvo Optical Scanhead: ENCODER ZEROED (< 1.0 µrad Jitter)"
-                        color: testStep >= 3 ? "#f8fafc" : "#64748b"
+                        text: "XY2-100 Galvo Hardware Command FIFO: " +
+                              (safetyViewModel ? safetyViewModel.galvoFifoDepth : 0) + " Queued | Scanhead Zeroed"
+                        color: root.fpgaOk ? "#f8fafc" : "#64748b"
                         font.pixelSize: 13
                         font.family: "Menlo, Courier, monospace"
                     }
                 }
 
-                // Check 4: Stereo Watchdog
+                // Check 4: Stereo Watchdog (Live Limit from MotionWatchdog)
                 RowLayout {
                     spacing: 12
                     CockpitIcon {
-                        name: testStep >= 4 ? "check" : "dot"
-                        color: testStep >= 4 ? "#10b981" : "#64748b"
+                        name: root.fpgaOk ? "check" : "dot"
+                        color: root.fpgaOk ? "#10b981" : "#64748b"
                         size: 16
                     }
                     Text {
-                        text: "Optical Stereo Motion Tracking Watchdog: CALIBRATED (50 µm Sub-Frame Trip Budget)"
-                        color: testStep >= 4 ? "#f8fafc" : "#64748b"
+                        text: "Optical Stereo Motion Watchdog: ACTIVE (Configured Trip Limit: " +
+                              (safetyViewModel ? safetyViewModel.watchdogLimitUm.toFixed(1) : "100.0") + " µm)"
+                        color: root.fpgaOk ? "#f8fafc" : "#64748b"
                         font.pixelSize: 13
                         font.family: "Menlo, Courier, monospace"
                     }
                 }
 
-                // Check 5: Smoke Evacuation & Shutter Solenoid
+                // Check 5: Live Shutter Register & IEC 62304 State
                 RowLayout {
                     spacing: 12
                     CockpitIcon {
-                        name: testStep >= 5 ? "check" : "dot"
-                        color: testStep >= 5 ? "#10b981" : "#64748b"
+                        name: root.postChecksOk ? "check" : "dot"
+                        color: root.postChecksOk ? "#10b981" : "#64748b"
                         size: 16
                     }
                     Text {
-                        text: "Surgical Smoke Evacuator (28.5 L/min) & Safety Shutter Solenoid: ARMED & READY"
-                        color: testStep >= 5 ? "#f8fafc" : "#64748b"
+                        text: "Safety Shutter (REG_SHUTTER_STATE): " +
+                              (safetyViewModel ? safetyViewModel.shutterStateText : "DROPPED_SAFE") +
+                              " | IEC 62304 State: " + (safetyViewModel ? safetyViewModel.stateText : "STANDBY")
+                        color: root.postChecksOk ? "#38bdf8" : "#64748b"
+                        font.bold: true
                         font.pixelSize: 13
                         font.family: "Menlo, Courier, monospace"
                     }
@@ -175,7 +172,7 @@ Rectangle {
                 // Progress Bar
                 ProgressBar {
                     Layout.fillWidth: true
-                    value: testStep / 5.0
+                    value: root.postChecksOk ? 1.0 : 0.0
                     background: Rectangle {
                         implicitHeight: 8
                         color: "#1e293b"
@@ -197,18 +194,20 @@ Rectangle {
             }
         }
 
-        // Action Button
+        // Action Button (First-Time Commissioning Wizard vs Daily Surgeon Login)
         Button {
             id: proceedBtn
             Layout.alignment: Qt.AlignHCenter
-            Layout.preferredWidth: 320
-            Layout.preferredHeight: 52
-            enabled: testStep >= 5
+            Layout.preferredWidth: 460
+            Layout.preferredHeight: 54
+            enabled: root.postChecksOk && (!workflowViewModel || !workflowViewModel.requireProvisioning || workflowViewModel.isProvisioned)
             contentItem: RowLayout {
                 spacing: 10
                 anchors.centerIn: parent
                 Text {
-                    text: "PROCEED TO OPERATOR LOGIN"
+                    text: (workflowViewModel && !workflowViewModel.isCommissioned)
+                          ? "LAUNCH FIRST-TIME COMMISSIONING WIZARD"
+                          : "PROCEED TO OPERATOR LOGIN"
                     color: proceedBtn.enabled ? "#ffffff" : "#64748b"
                     font.bold: true
                     font.pixelSize: 14
@@ -226,7 +225,11 @@ Rectangle {
             }
             onClicked: {
                 if (workflowViewModel) {
-                    workflowViewModel.navigateTo("LOGIN");
+                    if (!workflowViewModel.isCommissioned) {
+                        workflowViewModel.navigateTo("FIRST_RUN");
+                    } else {
+                        workflowViewModel.navigateTo("LOGIN");
+                    }
                 }
             }
         }

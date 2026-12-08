@@ -22,6 +22,13 @@ Rectangle {
             safetyViewModel: root.safetyViewModel
         }
 
+        // Compact RUO Multi-Modal Profile & <2 us FPGA Fault-Injection Bar
+        RuoControlBar {
+            Layout.fillWidth: true
+            workflowViewModel: root.workflowViewModel
+            safetyViewModel: root.safetyViewModel
+        }
+
         // Main Center Stage: 4-Quadrant MPR Viewports + 12-Sector Margin Radar Clock
         SplitView {
             id: mainSplitView
@@ -49,6 +56,8 @@ Rectangle {
                 SplitView.preferredWidth: 980
                 SplitView.minimumWidth: 520
                 aiViewModel: root.aiMarginViewModel
+                safetyViewModel: root.safetyViewModel
+                workflowViewModel: root.workflowViewModel
             }
 
             // Right: 12-Sector Radial Margin Radar Clock & Real-time AI Margin Telemetry

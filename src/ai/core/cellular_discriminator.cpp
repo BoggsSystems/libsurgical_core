@@ -123,7 +123,7 @@ std::pair<float, TissueClass> CellularDiscriminator::classify_voxel(
         return {0.92f, TissueClass::TARGET_PATHOLOGY};
     }
 
-    // Normal stroma / dermis
+    // Normal background stroma
     return {0.02f, TissueClass::NORMAL_TISSUE};
 }
 

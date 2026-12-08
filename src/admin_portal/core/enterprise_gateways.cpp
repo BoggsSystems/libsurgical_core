@@ -295,16 +295,16 @@ std::vector<SurgicalCore::Cockpit::PatientRecord> HospitalEnterpriseGateway::que
     SurgicalCore::Cockpit::PatientRecord p1;
     p1.patient_id = "MRN_839201";
     p1.full_name = "Jane Doe";
-    p1.anatomical_location = "Right Nasal Ala";
-    p1.presumptive_diagnosis = "Infiltrative Basal Cell Carcinoma";
+    p1.anatomical_location = "Right Upper Outer Quadrant Resection Bed";
+    p1.presumptive_diagnosis = "Infiltrative Solid-Organ Neoplasm";
     p1.scheduled_stages = 2;
     results.push_back(p1);
 
     SurgicalCore::Cockpit::PatientRecord p2;
     p2.patient_id = "MRN_991823";
     p2.full_name = "David Miller";
-    p2.anatomical_location = "Left Auricular Helix (Ear)";
-    p2.presumptive_diagnosis = "Nodular Basal Cell Carcinoma";
+    p2.anatomical_location = "Left Lateral Oropharyngeal Margin";
+    p2.presumptive_diagnosis = "Nodular Mucosal Neoplasm";
     p2.scheduled_stages = 1;
     results.push_back(p2);
 

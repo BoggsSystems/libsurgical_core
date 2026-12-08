@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(SurgicalCore VERSION 0.1.0 LANGUAGES CXX)
+project(SurgicalCore VERSION 1.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -23,14 +23,17 @@ else()
     message(STATUS "OpenMP not found. Compiling in serial fallback mode.")
 endif()
 
+set(SURGICAL_CORE_ROOT_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+option(SURGICAL_CORE_BUILD_TESTS "Build SurgicalCore unit tests" ${PROJECT_IS_TOP_LEVEL})
+
 # Include directories
 include_directories(
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${CMAKE_CURRENT_SOURCE_DIR}/protos
 )
 
 # Subdirectories
-enable_testing()
 add_subdirectory(protos)
 add_subdirectory(src/hal)
 add_subdirectory(src/engine/oct_reconstruction)
@@ -43,4 +46,9 @@ add_subdirectory(src/clinical_core)
 add_subdirectory(src/cockpit)
 add_subdirectory(src/admin_portal)
 add_subdirectory(src/benchmark)
-add_subdirectory(tests)
+if(SURGICAL_CORE_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(tests)
+endif()
+
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/SurgicalCoreInstall.cmake)

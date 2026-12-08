@@ -75,6 +75,46 @@ public:
         AblationCrater& out_crater) = 0;
 };
 
+// Indication-specific policy hook for pre-ablation veto, safety cushion, and multi-pass stepping
+class IAblationPolicy {
+public:
+    virtual ~IAblationPolicy() = default;
+
+    // Returns true if resection must be vetoed before firing (e.g., occult invasive disease)
+    virtual bool check_pre_ablation_veto(
+        const SurgicalCore::Reconstruction::SVOVolume& volume,
+        std::string& out_reason) const {
+        (void)volume;
+        (void)out_reason;
+        return false;
+    }
+
+    // Filters individual target points (e.g., enforcing stromal safety cushion)
+    virtual bool allow_target_point(
+        const SurgicalCore::Reconstruction::SVOVolume& volume,
+        const Point3D& target_mm) const {
+        (void)volume;
+        (void)target_mm;
+        return true;
+    }
+
+    // Allows indication package to override laser parameters (e.g. <250 nJ cold photodisruption)
+    virtual LaserParams configure_laser_params(LaserParams base_params) const {
+        return base_params;
+    }
+
+    // Per-voxel adaptive gear selection (e.g. Gear 1 Bulk > 250 um vs. Gear 2 Feathering <= 250 um)
+    virtual AblationGear select_voxel_gear(
+        const SurgicalCore::Reconstruction::SVOVolume& volume,
+        const Point3D& target_mm,
+        LaserParams& out_params) const {
+        (void)volume;
+        (void)target_mm;
+        out_params = configure_laser_params(out_params);
+        return AblationGear::PRECISION_FEATHERING;
+    }
+};
+
 // Closed-Loop Surgical Controller (Sense -> Classify -> Act -> Verify)
 class IClosedLoopSurgicalController {
 public:
@@ -82,11 +122,20 @@ public:
 
     virtual void set_fpga_bus(std::shared_ptr<SurgicalCore::HAL::IFPGABus> bus) { (void)bus; }
     virtual std::shared_ptr<SurgicalCore::HAL::IFPGABus> get_fpga_bus() const { return nullptr; }
+    virtual void set_policy(std::shared_ptr<IAblationPolicy> policy) { (void)policy; }
 
-    // Executes a complete autonomous or surgeon-supervised Mohs stage
+    // Executes a complete autonomous or surgeon-supervised resection stage
     virtual ClosedLoopVerification execute_resection_stage(
         SurgicalCore::Reconstruction::SVOVolume& volume,
         uint32_t stage_index = 1) = 0;
+
+    // Executes continuous rolling 64^3 dirty-brick OCT -> AI -> Laser BAR0 FIFO closed loop (< 20 ms p99)
+    virtual ClosedLoopVerification execute_streaming_closed_loop(
+        SurgicalCore::Reconstruction::SVOVolume& volume,
+        uint32_t kerf_stride_y = 4) {
+        (void)kerf_stride_y;
+        return execute_resection_stage(volume, 1);
+    }
 };
 
 } // namespace SurgicalCore::Ablation

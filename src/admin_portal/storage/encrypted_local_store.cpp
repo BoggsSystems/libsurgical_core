@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <iomanip>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -18,7 +19,7 @@ namespace {
 
 std::atomic<uint64_t> g_store_instance_counter{1};
 
-constexpr char kStoreMagic[4] = {'S', 'M', 'E', 'S'};
+constexpr char kStoreMagic[4] = {'S', 'C', 'E', 'S'};
 constexpr uint32_t kStoreVersion = 1;
 constexpr size_t kIvBytes = 12;
 constexpr size_t kTagBytes = 16;
@@ -114,7 +115,7 @@ EncryptedLocalStore::EncryptedLocalStore(
         } else {
             uint64_t inst = g_store_instance_counter.fetch_add(1, std::memory_order_relaxed);
             store_path_ = std::filesystem::temp_directory_path() /
-                          ("smart_mohs_store_" + std::to_string(getpid()) + "_" +
+                          ("surgical_core_store_" + std::to_string(getpid()) + "_" +
                            std::to_string(inst) + ".enc");
         }
     }
@@ -174,7 +175,7 @@ EncryptedLocalStore::EncryptedLocalStore(
 
     UserAccount surgeon;
     surgeon.username = "dr_lin";
-    surgeon.display_name = "Dr. Sarah Lin, MD, FACMS";
+    surgeon.display_name = "Dr. Sarah Lin, MD, FACS";
     surgeon.email = "slin@hospital.org";
     surgeon.role = UserRole::ATTENDING_SURGEON;
     surgeon.rfid_badge_id = "RFID_TAG_98721A";
@@ -495,6 +496,61 @@ bool EncryptedLocalStore::save_calibration_record(const GalvoCalibrationRecord& 
 std::vector<GalvoCalibrationRecord> EncryptedLocalStore::get_calibration_history() {
     std::lock_guard<std::mutex> lock(mutex_);
     return calibration_records_;
+}
+
+bool EncryptedLocalStore::save_indication_packet(
+    const std::string& cart_id,
+    const std::string& packet_json) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto path = store_path_.parent_path() / ("sces_packet_" + cart_id + ".json");
+    std::ofstream out(path, std::ios::trunc);
+    if (!out.is_open()) return false;
+    out << packet_json;
+    return out.good();
+}
+
+bool EncryptedLocalStore::load_indication_packet(
+    const std::string& cart_id,
+    std::string& out_packet_json) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto path = store_path_.parent_path() / ("sces_packet_" + cart_id + ".json");
+    std::ifstream in(path);
+    if (!in.is_open()) return false;
+    std::ostringstream buf;
+    buf << in.rdbuf();
+    out_packet_json = buf.str();
+    return !out_packet_json.empty();
+}
+
+bool EncryptedLocalStore::clear_indication_packet(const std::string& cart_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::error_code ec;
+    const auto p1 = store_path_.parent_path() / ("sces_packet_" + cart_id + ".json");
+    const auto p2 = store_path_.parent_path() / ("sces_commissioned_" + cart_id + ".flag");
+    std::filesystem::remove(p2, ec);
+    return std::filesystem::remove(p1, ec);
+}
+
+bool EncryptedLocalStore::save_commissioned_state(
+    const std::string& cart_id,
+    bool commissioned) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto path = store_path_.parent_path() / ("sces_commissioned_" + cart_id + ".flag");
+    if (!commissioned) {
+        std::error_code ec;
+        std::filesystem::remove(path, ec);
+        return true;
+    }
+    std::ofstream out(path, std::ios::trunc);
+    if (!out.is_open()) return false;
+    out << "COMMISSIONED=1\n";
+    return out.good();
+}
+
+bool EncryptedLocalStore::is_commissioned(const std::string& cart_id) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto path = store_path_.parent_path() / ("sces_commissioned_" + cart_id + ".flag");
+    return std::filesystem::exists(path);
 }
 
 } // namespace SurgicalCore::AdminPortal

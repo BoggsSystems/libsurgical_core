@@ -47,18 +47,19 @@ Rectangle {
         // Summary Card
         Rectangle {
             Layout.fillWidth: true
-            height: 380
+            implicitHeight: summaryCol.implicitHeight + 52
             color: "#0f172a"
             radius: 12
             border.color: "#1e293b"
 
             ColumnLayout {
+                id: summaryCol
                 anchors.fill: parent
-                anchors.margins: 28
-                spacing: 16
+                anchors.margins: 26
+                spacing: 14
 
                 Text {
-                    text: "HISTOPATHOLOGICAL MARGIN VERIFICATION SUMMARY"
+                    text: "SIGNED DUAL-VOLUME DICOM-OCT DIGITAL PATHOLOGY SPECIMEN"
                     color: "#94a3b8"; font.bold: true; font.pixelSize: 12; font.letterSpacing: 1.2
                 }
 
@@ -91,9 +92,31 @@ Rectangle {
                         Layout.fillWidth: true; height: 75; color: "#1e1b4b"; radius: 8
                         ColumnLayout {
                             anchors.centerIn: parent
-                            Text { text: "STAGES REQUIRED"; color: "#a5b4fc"; font.bold: true; font.pixelSize: 11 }
-                            Text { text: "Stage 1"; color: "#ffffff"; font.bold: true; font.pixelSize: 16 }
+                            Text { text: "524B LEDGER & PURGE"; color: "#a5b4fc"; font.bold: true; font.pixelSize: 11 }
+                            Text { text: "Zero-PHI CRC32 · ECDSA"; color: "#ffffff"; font.bold: true; font.pixelSize: 14 }
                         }
+                    }
+                }
+
+                ColumnLayout {
+                    spacing: 4
+                    Text { text: "Provisioned Multi-Modal Transducer & PHY Configuration:"; color: "#64748b"; font.pixelSize: 11; font.bold: true }
+                    Text {
+                        text: root.workflowViewModel
+                            ? (root.workflowViewModel.priorBiopsyAccession + "  |  " + root.workflowViewModel.tzClassificationText)
+                            : ""
+                        color: "#34d399"; font.pixelSize: 12; font.bold: true
+                    }
+                }
+
+                ColumnLayout {
+                    spacing: 4
+                    Text { text: "Dual-Volume 3D Optical Biopsy Specimen Digests (DICOM-OCT PACS Record):"; color: "#64748b"; font.pixelSize: 11; font.bold: true }
+                    Text {
+                        text: root.workflowViewModel
+                            ? ("Pre-Op  SHA-256: " + root.workflowViewModel.preOpVolumeSha256 + "\nPost-Op SHA-256: " + root.workflowViewModel.postOpVolumeSha256)
+                            : ""
+                        color: "#cbd5e1"; font.pixelSize: 11; font.family: "Menlo"
                     }
                 }
 

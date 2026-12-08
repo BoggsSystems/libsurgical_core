@@ -58,8 +58,8 @@ void print_mpr_viewports(const CockpitBundle& cockpit) {
     std::cout << "  │    Cursor: (" << pos.x_mm << ", " << pos.y_mm << ", " << pos.z_mm << ") mm │    Margin Area: " << std::setprecision(2) << area << " mm²        │\n";
     std::cout << "  ├─────────────────────────────────┼─────────────────────────────────┤\n";
     std::cout << "  │ 3. Cross-Section B-Scan (XZ)    │ 4. Cross-Section B-Scan (YZ)    │\n";
-    std::cout << "  │    Deep Reticular Margin Cut    │    Lateral Margin Boundaries    │\n";
-    std::cout << "  │    Tumor Floor: " << (floor_violated ? "\033[31mVIOLATION BLOCKED\033[0m" : "\033[32mPROTECTED\033[0m") << "         │    Digital Cryosection: ACTIVE  │\n";
+    std::cout << "  │    Deep Axial Margin Cut        │    Lateral Margin Boundaries    │\n";
+    std::cout << "  │    Tumor Floor: " << (floor_violated ? "\033[31mVIOLATION BLOCKED\033[0m" : "\033[32mPROTECTED\033[0m") << "         │    En-Face Optical Slice: ACTIVE│\n";
     std::cout << "  └─────────────────────────────────┴─────────────────────────────────┘\n";
     std::cout << "--------------------------------------------------------------------------------\n";
 }

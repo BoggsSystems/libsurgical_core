@@ -250,7 +250,7 @@ module tb_sc_fpga;
             $fatal(1);
         end
 
-        $display("PASS: All SmartMohs FPGA SystemVerilog RTL checks passed!");
+        $display("PASS: All SurgicalCore FPGA SystemVerilog RTL checks passed!");
         $finish;
     end
 

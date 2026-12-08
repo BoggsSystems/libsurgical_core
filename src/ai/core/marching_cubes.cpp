@@ -377,38 +377,64 @@ bool MarchingCubesExtractor::extract_mesh(
         {0, 4}, {1, 5}, {2, 6}, {3, 7}
     };
 
-    for (uint32_t z = 0; z < depth - 1; ++z) {
-        for (uint32_t y = 0; y < height - 1; ++y) {
+    const float* probs_raw = prob_map.probabilities();
+    const size_t z_stride = static_cast<size_t>(width);
+    const size_t y_stride = static_cast<size_t>(depth) * z_stride;
+    const float iso = iso_threshold_;
+
+    // Iterate in memory-native Y -> Z -> X order with direct row pointers & early empty-cube skip
+    for (uint32_t y = 0; y < height - 1; ++y) {
+        const float* y0_base = probs_raw + static_cast<size_t>(y) * y_stride;
+        const float* y1_base = y0_base + y_stride;
+
+        for (uint32_t z = 0; z < depth - 1; ++z) {
+            const float* r_y0_z0 = y0_base + static_cast<size_t>(z) * z_stride;
+            const float* r_y0_z1 = r_y0_z0 + z_stride;
+            const float* r_y1_z0 = y1_base + static_cast<size_t>(z) * z_stride;
+            const float* r_y1_z1 = r_y1_z0 + z_stride;
+
             for (uint32_t x = 0; x < width - 1; ++x) {
-                // 1. Evaluate 8 corners
-                float corner_vals[8];
-                Vec3f corner_pos[8];
+                const float v0 = r_y0_z0[x];
+                const float v1 = r_y0_z0[x + 1];
+                const float v2 = r_y1_z0[x + 1];
+                const float v3 = r_y1_z0[x];
+                const float v4 = r_y0_z1[x];
+                const float v5 = r_y0_z1[x + 1];
+                const float v6 = r_y1_z1[x + 1];
+                const float v7 = r_y1_z1[x];
+
                 uint8_t cube_index = 0;
+                if (v0 >= iso) cube_index |= 1u;
+                if (v1 >= iso) cube_index |= 2u;
+                if (v2 >= iso) cube_index |= 4u;
+                if (v3 >= iso) cube_index |= 8u;
+                if (v4 >= iso) cube_index |= 16u;
+                if (v5 >= iso) cube_index |= 32u;
+                if (v6 >= iso) cube_index |= 64u;
+                if (v7 >= iso) cube_index |= 128u;
 
-                for (int i = 0; i < 8; ++i) {
-                    uint32_t cx = x + kCornerOffsets[i][0];
-                    uint32_t cy = y + kCornerOffsets[i][1];
-                    uint32_t cz = z + kCornerOffsets[i][2];
-                    corner_vals[i] = prob_map.get_probability(cx, cy, cz);
-                    corner_pos[i] = {
-                        static_cast<float>(cx) * pitch.x,
-                        static_cast<float>(cy) * pitch.y,
-                        static_cast<float>(cz) * pitch.z
-                    };
-                    if (corner_vals[i] >= iso_threshold_) {
-                        cube_index |= (1 << i);
-                    }
-                }
-
-                // If completely inside or completely outside, skip
-                if (kEdgeTable[cube_index] == 0) {
+                // Fast reject (~97%+ empty/interior cubes) before computing corner coordinates
+                const int edge_mask = kEdgeTable[cube_index];
+                if (edge_mask == 0) {
                     continue;
                 }
+
+                const float corner_vals[8] = {v0, v1, v2, v3, v4, v5, v6, v7};
+                const float x0 = static_cast<float>(x) * pitch.x;
+                const float x1 = static_cast<float>(x + 1) * pitch.x;
+                const float y0 = static_cast<float>(y) * pitch.y;
+                const float y1 = static_cast<float>(y + 1) * pitch.y;
+                const float z0 = static_cast<float>(z) * pitch.z;
+                const float z1 = static_cast<float>(z + 1) * pitch.z;
+
+                const Vec3f corner_pos[8] = {
+                    {x0, y0, z0}, {x1, y0, z0}, {x1, y1, z0}, {x0, y1, z0},
+                    {x0, y0, z1}, {x1, y0, z1}, {x1, y1, z1}, {x0, y1, z1}
+                };
 
                 // 2. Interpolate edge intersections
                 Vec3f edge_vertices[12];
                 Vec3f edge_normals[12];
-                const int edge_mask = kEdgeTable[cube_index];
 
                 for (int e = 0; e < 12; ++e) {
                     if (edge_mask & (1 << e)) {

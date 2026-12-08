@@ -1,4 +1,4 @@
-// SmartMohs FPGA SystemVerilog Package
+// SurgicalCore FPGA SystemVerilog Package
 // Shared constants, BAR0 register offsets, packed frame formats, and safety enums.
 // Compatible with Vivado, Verilator, and Icarus Verilog (-g2012).
 
@@ -14,10 +14,10 @@ package sc_pkg;
     localparam int unsigned MAX_MOTION_UM       = 100;           // 0.1 mm = 100 um
     localparam int unsigned WATCHDOG_TIMEOUT_MS = 10;            // 10 ms default heartbeat timeout
     localparam int unsigned WATCHDOG_CYCLES     = (SYS_CLK_HZ / 1000) * WATCHDOG_TIMEOUT_MS;
-    localparam int unsigned SHUTTER_MAX_CYCLES  = 200_000;       // 2 ms @ 100 MHz
+    localparam int unsigned SHUTTER_MAX_CYCLES  = 600_000;       // 6.0 ms max mechanical transit @ 100 MHz (3.8 ms nominal)
 
     // Hardware IDs
-    localparam logic [31:0] MAGIC_ID_VAL        = 32'h534D_4F48; // "SCOR"
+    localparam logic [31:0] MAGIC_ID_VAL        = 32'h5343_4F52; // "SCOR"
     localparam logic [31:0] FIRMWARE_VER_VAL    = 32'h0001_0000; // v1.0.0
 
     // BAR0 Register Offsets (matches FPGARegisters & surgical_fpga_uapi.h)
@@ -28,6 +28,7 @@ package sc_pkg;
     localparam logic [11:0] REG_SHUTTER_STATE          = 12'h010;
     localparam logic [11:0] REG_WATCHDOG_HEARTBEAT     = 12'h014;
     localparam logic [11:0] REG_INTERLOCK_CAUSE        = 12'h018;
+    localparam logic [11:0] REG_AOM_RF_STATE           = 12'h01C; // Stage 1 electronic AOM gate (<1 us)
     localparam logic [11:0] REG_GALVO_QUEUE_HEAD       = 12'h020;
     localparam logic [11:0] REG_GALVO_QUEUE_TAIL       = 12'h024;
     localparam logic [11:0] REG_ESTOP_STATE            = 12'h028;
@@ -35,6 +36,7 @@ package sc_pkg;
     localparam logic [11:0] REG_CRATER_DEPTH_UM        = 12'h030;
     localparam logic [11:0] REG_ENERGY_DELIVERED_UJ    = 12'h034;
     localparam logic [11:0] REG_VAPORIZED_VOXELS       = 12'h038;
+    localparam logic [11:0] REG_MOTION_LIMIT_UM        = 12'h03C; // Programmable residual trip ceiling
 
     // Host-to-FPGA 64-bit Frame FIFO Push Port
     localparam logic [11:0] REG_FIFO_PUSH_LO           = 12'h040;
@@ -42,7 +44,36 @@ package sc_pkg;
     localparam logic [11:0] REG_FIFO_DEPTH             = 12'h048;
     localparam logic [11:0] REG_FIFO_CTRL              = 12'h04C; // [0]: Flush FIFO
 
-    // Shutter State Enum (matches SmartMohs::HAL::ShutterState)
+    // Generic 4-Channel Pneumatic Manifold Pressure ADCs & Purge Flow
+    localparam logic [11:0] REG_PNEUMATIC_CH0_MMHG     = 12'h050;
+    localparam logic [11:0] REG_PNEUMATIC_CH1_MMHG     = 12'h054;
+    localparam logic [11:0] REG_PNEUMATIC_CH2_MMHG     = 12'h058;
+    localparam logic [11:0] REG_PNEUMATIC_CH3_MMHG     = 12'h05C;
+    localparam logic [11:0] REG_DRY_PURGE_MLPM         = 12'h060;
+    localparam logic [11:0] REG_STAGE_TILE_X_UM        = 12'h064; // Internal 2-axis piezo carriage X (signed um)
+    localparam logic [11:0] REG_STAGE_TILE_Y_UM        = 12'h068; // Internal 2-axis piezo carriage Y (signed um)
+    localparam logic [11:0] REG_MANIFOLD_VENT_ALLOW    = 12'h06C; // 0 = Plume flush locked, 1 = Safe to vent suction
+    localparam logic [11:0] REG_AIMING_BEAM_CTRL       = 12'h070; // Coaxial Class 2 aiming reticle enable (when AOM blanked)
+    localparam logic [11:0] REG_AIMING_BEAM_XY         = 12'h074; // Packed (x_um[15:0], y_um[31:16]) reticle target
+
+    // Multi-Modal v1.0 Safety & Multi-PHY Registers
+    localparam logic [11:0] REG_MIN_SDF_UM             = 12'h078; // Current 3D signed-distance clearance (signed um, default 10000)
+    localparam logic [11:0] REG_SAFETY_FLOOR_UM        = 12'h07C; // Programmable min SDF floor ceiling (um; 0 = disabled)
+    localparam logic [11:0] REG_PACER_CYCLES           = 12'h080; // Programmable pacer cycles per FIFO pop (0 = PACER_CYCLES)
+    localparam logic [11:0] REG_ACTIVE_PHY_MASK        = 12'h084; // [5:0]: Enabled PHY mask, [30]: UnderrunCheckEn, [31]: ParityCheckEn
+    localparam logic [11:0] REG_FAULT_CLK_DELTA        = 12'h088; // Latched clock-cycle delta from fault detection to gate cutoff
+
+    localparam logic [31:0] DEFAULT_MIN_SDF_UM         = 32'd10000;
+    localparam logic [31:0] DEFAULT_ACTIVE_PHY_MASK    = 32'h0000_003F;
+
+    // Stage 1 Electronic AOM Gate Enum (<1 us RF blanking)
+    typedef enum logic [1:0] {
+        AOM_BLANKED_SAFE   = 2'd0,
+        AOM_ARMED_GATED    = 2'd1,
+        AOM_ACTIVE_PULSING = 2'd2
+    } aom_rf_state_t;
+
+    // Shutter State Enum (matches SurgicalCore::HAL::ShutterState)
     typedef enum logic [1:0] {
         SHUTTER_DROPPED_SAFE  = 2'd0,
         SHUTTER_ARMED         = 2'd1,
@@ -50,18 +81,33 @@ package sc_pkg;
         SHUTTER_FAULT_TRIPPED = 2'd3
     } shutter_state_t;
 
-    // Interlock Cause Enum (matches SmartMohs::HAL::InterlockCause)
-    typedef enum logic [2:0] {
-        CAUSE_NONE                 = 3'd0,
-        CAUSE_E_STOP_BUTTON        = 3'd1,
-        CAUSE_MOTION_WATCHDOG      = 3'd2,
-        CAUSE_FOOT_PEDAL_RELEASE   = 3'd3,
-        CAUSE_WATCHDOG_TIMEOUT     = 3'd4,
-        CAUSE_OPTICAL_FIBER_BREAK  = 3'd5,
-        CAUSE_GALVO_POSITION_ERROR = 3'd6
+    // Multi-Modal Actuator PHY Identifiers
+    typedef enum logic [3:0] {
+        PHY_XY2_100      = 4'd0,
+        PHY_HIFU_SPI     = 4'd1,
+        PHY_ROBOT_CANFD  = 4'd2,
+        PHY_PIEZO_DAC    = 4'd3,
+        PHY_IRE_HV       = 4'd4,
+        PHY_FLUIDICS_PWM = 4'd5
+    } phy_id_t;
+
+    // Interlock Cause Enum (matches SurgicalCore::HAL::InterlockCause)
+    typedef enum logic [3:0] {
+        CAUSE_NONE                 = 4'd0,
+        CAUSE_E_STOP_BUTTON        = 4'd1,
+        CAUSE_MOTION_WATCHDOG      = 4'd2,
+        CAUSE_FOOT_PEDAL_RELEASE   = 4'd3,
+        CAUSE_WATCHDOG_TIMEOUT     = 4'd4,
+        CAUSE_OPTICAL_FIBER_BREAK  = 4'd5,
+        CAUSE_GALVO_POSITION_ERROR = 4'd6,
+        CAUSE_SHUTTER_STUCK_OPEN   = 4'd7,
+        CAUSE_SDF_FLOOR_BREACH     = 4'd8,
+        CAUSE_FRAME_PARITY_ERR     = 4'd9,
+        CAUSE_FIFO_UNDERRUN        = 4'd10,
+        CAUSE_ECG_WINDOW_VETO      = 4'd11
     } interlock_cause_t;
 
-    // 64-bit Packed Galvo Frame (Host C++ -> FPGA FIFO)
+    // Legacy 64-bit Packed Galvo Frame (Host C++ -> FPGA FIFO)
     // Bits [15:0]  : x_counts (signed 16-bit XY2-100 position)
     // Bits [31:16] : y_counts (signed 16-bit XY2-100 position)
     // Bits [47:32] : power_dac (unsigned 16-bit pulse energy/power)
@@ -78,5 +124,27 @@ package sc_pkg;
         logic [15:0] y_counts;
         logic [15:0] x_counts;
     } galvo_frame_t;
+
+    // Universal 64-bit Multi-PHY Packed Actuator Frame (SurgicalCore OS v1.0)
+    // Bit  [63]    : even_parity (even parity across bits [62:0], so ^raw[63:0] == 1'b0)
+    // Bits [62:57] : seq_id (6-bit rolling sequence counter)
+    // Bits [56:53] : phy_id (phy_id_t: 0=XY2_100, 1=HIFU_SPI, 2=ROBOT_CANFD, 3=PIEZO_DAC, 4=IRE_HV, 5=FLUIDICS_PWM)
+    // Bits [52:50] : phy_submode (3-bit protocol control; 3'b001 for XY2-100)
+    // Bit  [49]    : is_positive_margin
+    // Bit  [48]    : actuation_gate (laser_gate / RF gate / HV pulse gate)
+    // Bits [47:32] : ch_c_counts (power_dac / amplitude / Z / HV voltage)
+    // Bits [31:16] : ch_b_counts (y_counts / phase B / pulse width)
+    // Bits [15:0]  : ch_a_counts (x_counts / phase A / electrode mask)
+    typedef struct packed {
+        logic        even_parity;
+        logic [5:0]  seq_id;
+        logic [3:0]  phy_id;
+        logic [2:0]  phy_submode;
+        logic        is_positive_margin;
+        logic        actuation_gate;
+        logic [15:0] ch_c_counts;
+        logic [15:0] ch_b_counts;
+        logic [15:0] ch_a_counts;
+    } actuator_frame_t;
 
 endpackage : sc_pkg

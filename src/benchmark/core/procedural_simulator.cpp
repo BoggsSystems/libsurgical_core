@@ -52,6 +52,7 @@ ProceduralSimulationSummary ProceduralSimulator::run_full_procedure() {
 
     // Rescan: Stage 1 reveals 96.5% clearance (residual margin positive)
     auto m1 = cockpit.workflow_vm->verify_rescan();
+    (void)m1;
     cockpit.safety_hud_vm->set_foot_pedal(false);
 
     // 6. Advance to Stage 2
@@ -86,7 +87,7 @@ ProceduralSimulationSummary ProceduralSimulator::run_full_procedure() {
 
     // 8. HL7 / FHIR EHR Sync (Epic/Cerner)
     SurgicalCore::AdminPortal::FHIRProcedureResource fhir_proc{};
-    fhir_proc.procedure_id = "PROC_839201_MOHS";
+    fhir_proc.procedure_id = "PROC_839201_RESECTION";
     fhir_proc.patient_mrn = summary.patient_id;
     fhir_proc.margin_clearance_percent = summary.final_margin_clearance_percent;
     summary.fhir_ehr_sync_successful = admin.hospital_gateway->push_fhir_procedure_report(
@@ -130,7 +131,10 @@ std::string ProceduralSimulator::generate_regulatory_report(
     oss << "- **Compliance Status**: " << (g2g.is_compliant ? "VERIFIED COMPLIANT" : "NON-COMPLIANT") << "\n\n";
 
     oss << "## 2. Hardware-in-the-Loop (HIL) Safety Trip Verification (IEC 62304 Class C)\n";
-    oss << "- **Injected Displacement**: " << hil.injected_displacement_um << " µm (> 100 µm threshold)\n";
+    oss << "- **Injected Displacement**: " << hil.injected_displacement_um << " µm (> 20 µm anchor threshold)\n";
+    oss << "- **10 kHz Stationary-Anchor OCT Gate Period**: " << hil.oct_anchor_gate_period_us << " µs\n";
+    oss << "- **50W Free-Space TeO2 AOM Blanking**: " << hil.aom_optical_blanking_us << " µs (> 52 dB extinction)\n";
+    oss << "- **Worst-Case Motion-to-Optical-Blanking**: " << hil.worst_case_motion_to_blank_us << " µs (Budget: <= 105 µs)\n";
     oss << "- **Watchdog Detection Latency**: " << hil.watchdog_detection_us << " µs (Budget: < 50 µs)\n";
     oss << "- **FPGA Laser Gate Disable Latency**: " << hil.fpga_gate_disable_us << " µs (Budget: < 50 µs)\n";
     oss << "- **Solenoid Optical Shutter Drop**: " << hil.mechanical_shutter_drop_ms << " ms (Budget: < 2.0 ms)\n";
@@ -151,6 +155,28 @@ std::string ProceduralSimulator::generate_regulatory_report(
     oss << "- **HL7 / FHIR EHR Sync (Epic/Cerner)**: " << (sim.fhir_ehr_sync_successful ? "SYNCHRONIZED" : "FAILED") << "\n";
     oss << "- **Overall Clinical Outcome**: " << (sim.procedure_successful ? "SUCCESSFUL COMPLETE RESECTION" : "FAILED") << "\n";
 
+    return oss.str();
+}
+
+std::string ProceduralSimulator::generate_regulatory_report(
+    const GlassToGlassMetrics& g2g,
+    const GlassToLaserClosedLoopMetrics& g2l,
+    const HILSafetyMetrics& hil,
+    const ProceduralSimulationSummary& sim) const {
+    std::ostringstream oss;
+    oss << generate_regulatory_report(g2g, hil, sim);
+    oss << "\n## 4. FDA De Novo Closed-Loop Photon-to-Laser Verification (21 CFR 878.48XX Special Control #1)\n";
+    oss << "- **Closed-Loop Cycles Measured**: " << g2l.total_cycles_measured << " rolling 64^3 dirty-brick cycles\n";
+    oss << "- **Kerf-Ribbon Photon Arrival Window**: " << std::fixed << std::setprecision(2) << g2l.optical_kerf_ribbon_acquire_ms << " ms\n";
+    oss << "- **DMA + k-Space FFT Reconstruction**: " << g2l.dma_and_kspace_fft_ms << " ms\n";
+    oss << "- **64^3 Dirty-Brick Segmentation**: " << g2l.dirty_brick_ai_inference_ms << " ms\n";
+    oss << "- **Marching Cubes + 12-Sector Clearance**: " << g2l.marching_cubes_and_clearance_ms << " ms\n";
+    oss << "- **Registration + 20 kHz BAR0 FIFO Push**: " << g2l.trajectory_and_bar0_fifo_ms << " ms\n";
+    oss << "- **End-to-End Photon-to-Laser Mean**: " << g2l.end_to_end_mean_ms << " ms (Target: <= 15.0 ms)\n";
+    oss << "- **End-to-End Photon-to-Laser p99**: " << g2l.end_to_end_p99_ms << " ms (Target: <= 20.0 ms)\n";
+    oss << "- **BAR0 64-Bit Galvo Frames Dispatched**: " << g2l.bar0_frames_dispatched << "\n";
+    oss << "- **Low-SNR (< 20 dB) Interlock Verified**: " << (g2l.snr_interlock_verified ? "VERIFIED" : "FAILED") << "\n";
+    oss << "- **De Novo SLA Compliance**: " << (g2l.is_compliant ? "VERIFIED COMPLIANT" : "NON-COMPLIANT") << "\n";
     return oss.str();
 }
 

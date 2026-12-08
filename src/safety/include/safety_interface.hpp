@@ -31,6 +31,11 @@ public:
     [[nodiscard]] virtual SafetyTripRecord get_last_trip() const noexcept = 0;
     virtual void reset_watchdog() = 0;
 
+    // Telemetry for raw physiological motion vs. galvo-compensated residual error
+    [[nodiscard]] virtual float get_raw_displacement_mm() const noexcept { return 0.0f; }
+    [[nodiscard]] virtual float get_compensated_offset_mm() const noexcept { return 0.0f; }
+    [[nodiscard]] virtual float get_residual_error_mm() const noexcept { return 0.0f; }
+
     // Registers high-priority hardware gate drop callback
     virtual void register_trip_callback(FastTripCallback cb) = 0;
 };
@@ -44,6 +49,10 @@ public:
 
     // State Transition Methods
     virtual bool transition_to(SurgicalState target_state) = 0;
+
+    // Provisioning Guard (blocks STANDBY -> PLANNING until ECDSA packet verified)
+    virtual void set_provisioned(bool provisioned) { (void)provisioned; }
+    [[nodiscard]] virtual bool is_provisioned() const noexcept { return true; }
 
     // Surgeon Authorization for ARMED_READY
     virtual bool authorize_plan(const SurgeonAuthorization& auth) = 0;

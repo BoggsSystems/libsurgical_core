@@ -32,7 +32,7 @@ target_include_directories(surgical_reconstruction PUBLIC
     ${RECON_INCLUDE_DIR} 
     ${RECON_CORE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/src/hal/include
+    ${SURGICAL_CORE_ROOT_DIR}/src/hal/include
 )
 
 target_link_libraries(surgical_reconstruction PUBLIC surgical_hal)

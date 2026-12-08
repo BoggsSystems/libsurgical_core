@@ -16,7 +16,8 @@ enum class SurgicalState : uint8_t {
     ACTIVE_ABLATION = 3,    // Foot pedal engaged, galvo trajectory streaming, 120 Hz watchdog active
     PAUSED_VERIFY = 4,      // Intermediate margin verification / crater rescan
     INTERLOCK_TRIPPED = 5,  // Recoverable trip (motion >0.1mm, pedal released, smoke evac low)
-    ESTOP_FAULT = 6         // Non-recoverable latch (physical E-stop button, fiber break)
+    ESTOP_FAULT = 6,        // Non-recoverable latch (physical E-stop button, fiber break)
+    VETO_LOCKED_OUT = 7     // Pre-ablation clinical/pathology veto (e.g. invasive disease)
 };
 
 [[nodiscard]] inline constexpr const char* surgical_state_to_string(SurgicalState state) noexcept {
@@ -28,6 +29,7 @@ enum class SurgicalState : uint8_t {
         case SurgicalState::PAUSED_VERIFY: return "PAUSED_VERIFY";
         case SurgicalState::INTERLOCK_TRIPPED: return "INTERLOCK_TRIPPED";
         case SurgicalState::ESTOP_FAULT: return "ESTOP_FAULT";
+        case SurgicalState::VETO_LOCKED_OUT: return "VETO_LOCKED_OUT";
         default: return "UNKNOWN";
     }
 }
@@ -41,7 +43,8 @@ enum class InterlockSource : uint8_t {
     OPTICAL_FIBER_BREAK = 4,
     SMOKE_EVAC_FLOW_LOW = 5,
     FPGA_HEARTBEAT_TIMEOUT = 6,
-    GALVO_POSITION_ERROR = 7
+    GALVO_POSITION_ERROR = 7,
+    INDICATION_CUSTOM_INTERLOCK = 8
 };
 
 [[nodiscard]] inline constexpr const char* interlock_source_to_string(InterlockSource src) noexcept {
@@ -54,6 +57,7 @@ enum class InterlockSource : uint8_t {
         case InterlockSource::SMOKE_EVAC_FLOW_LOW: return "SMOKE_EVAC_FLOW_LOW";
         case InterlockSource::FPGA_HEARTBEAT_TIMEOUT: return "FPGA_HEARTBEAT_TIMEOUT";
         case InterlockSource::GALVO_POSITION_ERROR: return "GALVO_POSITION_ERROR";
+        case InterlockSource::INDICATION_CUSTOM_INTERLOCK: return "INDICATION_CUSTOM_INTERLOCK";
         default: return "UNKNOWN";
     }
 }
@@ -74,6 +78,7 @@ struct SafetyTripRecord {
     SurgicalState state_at_trip{SurgicalState::STANDBY};
     float displacement_mm{0.0f};
     float response_latency_us{0.0f};
+    uint16_t custom_code{0};
     char message[128]{0};
 };
 
@@ -90,10 +95,14 @@ struct SurgeonAuthorization {
 
 // Motion Watchdog Limits
 struct MotionLimits {
-    float max_displacement_mm{0.100f};   // 100 microns threshold (HAZ-001)
-    float max_velocity_mm_s{15.0f};       // Maximum allowable tracking velocity
-    float min_confidence{0.70f};         // Minimal acceptable stereo tracking confidence
-    uint32_t max_consecutive_drops{2};   // Tolerable missed tracking frames before trip
+    float max_displacement_mm{0.100f};             // Uncompensated residual error ceiling (HAZ-001)
+    float max_velocity_mm_s{15.0f};                // Maximum allowable uncompensated velocity
+    float min_confidence{0.70f};                   // Minimal acceptable stereo tracking confidence
+    uint32_t max_consecutive_drops{2};             // Tolerable missed tracking frames before trip
+    bool enable_active_tracking_compensation{false}; // Closed-loop XY2-100 galvo motion tracking
+    float active_tracking_capture_mm{0.250f};      // +/- 250 um optical servo capture envelope
+    float tracking_slew_rate_mm_s{1.20f};          // Smooth physiological tracking slew (breath/pulse)
+    float tracking_servo_gain{0.94f};              // Closed-loop servo gain per 120 Hz frame
 };
 
 } // namespace SurgicalCore::Safety

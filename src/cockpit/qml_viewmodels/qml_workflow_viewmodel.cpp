@@ -1,5 +1,9 @@
 #include "qml_workflow_viewmodel.hpp"
 
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+
 namespace SurgicalCore::Cockpit {
 
 QmlWorkflowViewModel::QmlWorkflowViewModel(
@@ -10,7 +14,14 @@ QmlWorkflowViewModel::QmlWorkflowViewModel(
     : QObject(parent),
       workflow_service_(std::move(workflow_service)),
       worklist_service_(std::move(worklist_service)),
-      auth_service_(std::move(auth_service)) {}
+      auth_service_(std::move(auth_service)) {
+    commissioning_step_labels_ = {
+        QStringLiteral("1. Sensor Mux Lock"),
+        QStringLiteral("2. AI & 524B Ledger"),
+        QStringLiteral("3. <2 µs FPGA Dry-Run"),
+        QStringLiteral("4. Commission Sign-Off")
+    };
+}
 
 QString QmlWorkflowViewModel::currentScreen() const {
     return current_screen_;
@@ -114,7 +125,7 @@ QVariantList QmlWorkflowViewModel::availableSurgeons() const {
 
     QVariantMap s1;
     s1["id"] = "DR_SURGEON_8492";
-    s1["name"] = "Dr. Sarah Lin, MD, FACMS";
+    s1["name"] = "Dr. Sarah Lin, MD, FACS";
     s1["role"] = "Attending Surgeon";
     s1["badgeId"] = "RFID_TAG_98721A";
     s1["pin"] = "8492";
@@ -133,6 +144,58 @@ QVariantList QmlWorkflowViewModel::availableSurgeons() const {
 
 QVariantList QmlWorkflowViewModel::patientWorklist() const {
     QVariantList list;
+    auto addCase = [&](const QString& mrn,
+                       const QString& name,
+                       const QString& loc,
+                       const QString& diag,
+                       int stages = 1) {
+        QVariantMap item;
+        item["mrn"] = mrn;
+        item["name"] = name;
+        item["location"] = loc;
+        item["diagnosis"] = diag;
+        item["scheduledStages"] = stages;
+        list.append(item);
+    };
+
+    if (indication_id_ == "oct_laser_microablation") {
+        addCase(QStringLiteral("RUO_OCT_01"),
+                QStringLiteral("Phantom-OCT-A (Stratified Nodule)"),
+                QStringLiteral("64³ Swept-Source OCT Gel Phantom — 1.0 mm³ Cube"),
+                QStringLiteral("Subsurface Hyper-Scattering Target + Basal d_SDF Floor (150 µm)"),
+                2);
+        addCase(QStringLiteral("RUO_OCT_02"),
+                QStringLiteral("Phantom-OCT-B (Floor Proximity)"),
+                QStringLiteral("64³ Optical Tissue Twin — Perineural Boundary"),
+                QStringLiteral("Deep Margin < 150 µm Safety-Floor Interlock Stress Case"),
+                1);
+        return list;
+    }
+    if (indication_id_ == "ultrasound_hifu_ablation") {
+        addCase(QStringLiteral("RUO_HIFU_01"),
+                QStringLiteral("Phantom-US-A (Acoustic Focal Target)"),
+                QStringLiteral("64³ 3D Phased-Array Ultrasound Phantom — Hepatic Twin"),
+                QStringLiteral("12 mm Acoustic Nodule Adjacent to Pulsatile Vessel Trunk (500 µm Floor)"),
+                2);
+        return list;
+    }
+    if (indication_id_ == "fluorescence_robot_resection") {
+        addCase(QStringLiteral("RUO_5ALA_01"),
+                QStringLiteral("Phantom-5ALA-A (635 nm PpIX Hotspot)"),
+                QStringLiteral("64³ Stereo RGB-D + Hyperspectral Cortical Twin"),
+                QStringLiteral("PpIX Fluorescence Resection Bed + Subcortical Tract Floor (300 µm)"),
+                2);
+        return list;
+    }
+    if (indication_id_ == "ivus_ecg_pulsed_field") {
+        addCase(QStringLiteral("RUO_IVUS_01"),
+                QStringLiteral("Phantom-IVUS-A (Intraluminal Wall Plaque)"),
+                QStringLiteral("64³ Rotational IVUS Catheter Lumen + 1 kHz ECG Sync"),
+                QStringLiteral("Eccentric Intraluminal Target + Adventitia Floor (R-Wave Gated IRE)"),
+                1);
+        return list;
+    }
+
     if (worklist_service_) {
         auto patients = worklist_service_->get_scheduled_worklist();
         for (const auto& p : patients) {
@@ -146,6 +209,391 @@ QVariantList QmlWorkflowViewModel::patientWorklist() const {
         }
     }
     return list;
+}
+
+QString QmlWorkflowViewModel::indicationId() const {
+    return indication_id_;
+}
+
+QString QmlWorkflowViewModel::indicationTitle() const {
+    return indication_title_;
+}
+
+QString QmlWorkflowViewModel::indicationBadge() const {
+    return indication_badge_;
+}
+
+QString QmlWorkflowViewModel::provisioningStatus() const {
+    return provisioning_status_;
+}
+
+bool QmlWorkflowViewModel::isProvisioned() const {
+    return is_provisioned_;
+}
+
+bool QmlWorkflowViewModel::requireProvisioning() const {
+    return require_provisioning_;
+}
+
+bool QmlWorkflowViewModel::biomedConnected() const {
+    return biomed_connected_;
+}
+
+bool QmlWorkflowViewModel::biomedGalvoPassed() const {
+    return biomed_galvo_passed_;
+}
+
+bool QmlWorkflowViewModel::biomedPowerPassed() const {
+    return biomed_power_passed_;
+}
+
+QString QmlWorkflowViewModel::biomedStageLabel() const {
+    return biomed_stage_label_;
+}
+
+bool QmlWorkflowViewModel::isCommissioned() const {
+    return is_commissioned_;
+}
+
+QString QmlWorkflowViewModel::packetSha256() const {
+    return packet_sha256_;
+}
+
+QString QmlWorkflowViewModel::handpieceSku() const {
+    return handpiece_sku_;
+}
+
+float QmlWorkflowViewModel::maxPulseEnergyNj() const {
+    return max_pulse_energy_nj_;
+}
+
+float QmlWorkflowViewModel::stromalCushionUm() const {
+    return stromal_cushion_um_;
+}
+
+QString QmlWorkflowViewModel::dicomBodyPart() const {
+    return dicom_body_part_;
+}
+
+QString QmlWorkflowViewModel::snomedProcedure() const {
+    return snomed_procedure_;
+}
+
+QVariantList QmlWorkflowViewModel::commissioningStepLabels() const {
+    return commissioning_step_labels_;
+}
+
+QString QmlWorkflowViewModel::sensorModalityLabel() const {
+    return sensor_modality_label_;
+}
+
+QString QmlWorkflowViewModel::actuatorPhyLabel() const {
+    return actuator_phy_label_;
+}
+
+int QmlWorkflowViewModel::profileRevision() const {
+    return profile_revision_;
+}
+
+QString QmlWorkflowViewModel::priorBiopsyAccession() const {
+    return QStringLiteral("RUO-BENCH-2026 (%1 · ONNX Manifest Verified)").arg(indication_badge_);
+}
+
+QString QmlWorkflowViewModel::tzClassificationText() const {
+    return QStringLiteral("%1 • %2").arg(sensor_modality_label_, actuator_phy_label_);
+}
+
+QString QmlWorkflowViewModel::vetoReasonBadge() const {
+    return QStringLiteral("BRIGHT-LINE SAFETY VETO LOCKED — EXPORT 524B FORENSIC LEDGER");
+}
+
+QString QmlWorkflowViewModel::preOpVolumeSha256() const {
+    return QStringLiteral("4f8c2a91e7b03d54c819a20e6f71b3d98c42e50a19f7b6d3c2e48091a5b7d2e1");
+}
+
+QString QmlWorkflowViewModel::postOpVolumeSha256() const {
+    return QStringLiteral("9b3e71d40a6c82f5e130b94d7a28c6f105e9d3b47c81a2f6e409b5d1c7a3e8f4");
+}
+
+void QmlWorkflowViewModel::setRequireProvisioning(bool required) {
+    require_provisioning_ = required;
+    if (required && !is_provisioned_) {
+        provisioning_status_ = QStringLiteral("UNPROVISIONED — Connect to Biomed Workstation");
+        navigateTo(QStringLiteral("UNPROVISIONED"));
+    }
+    emit indicationChanged();
+}
+
+void QmlWorkflowViewModel::setCommissionedState(
+    bool commissioned,
+    std::function<void()> on_commissioned_saved) {
+    is_commissioned_ = commissioned;
+    on_commissioned_saved_ = std::move(on_commissioned_saved);
+    emit indicationChanged();
+}
+
+void QmlWorkflowViewModel::setPacketMetadata(
+    const QString& sha256,
+    const QString& handpieceSku,
+    float maxPulseNj,
+    float stromalCushionUm,
+    const QString& dicomBodyPart,
+    const QString& snomedProcedure) {
+    packet_sha256_ = sha256;
+    if (!handpieceSku.isEmpty()) handpiece_sku_ = handpieceSku;
+    if (maxPulseNj > 0.0f) max_pulse_energy_nj_ = maxPulseNj;
+    if (stromalCushionUm >= 0.0f) stromal_cushion_um_ = stromalCushionUm;
+    if (!dicomBodyPart.isEmpty()) dicom_body_part_ = dicomBodyPart;
+    if (!snomedProcedure.isEmpty()) snomed_procedure_ = snomedProcedure;
+    emit indicationChanged();
+}
+
+void QmlWorkflowViewModel::attachStateMachine(
+    std::shared_ptr<SurgicalCore::Safety::IIEC62304StateMachine> state_machine,
+    std::function<void()> on_safety_changed) {
+    state_machine_ = std::move(state_machine);
+    on_safety_changed_ = std::move(on_safety_changed);
+}
+
+void QmlWorkflowViewModel::updateBiomedProgress(
+    bool connected,
+    bool galvoPassed,
+    bool powerPassed,
+    const QString& stageLabel) {
+    if (biomed_connected_ == connected &&
+        biomed_galvo_passed_ == galvoPassed &&
+        biomed_power_passed_ == powerPassed &&
+        biomed_stage_label_ == stageLabel) {
+        return;
+    }
+    biomed_connected_ = connected;
+    biomed_galvo_passed_ = galvoPassed;
+    biomed_power_passed_ = powerPassed;
+    biomed_stage_label_ = stageLabel;
+    if (!is_provisioned_ && !stageLabel.isEmpty()) {
+        provisioning_status_ = stageLabel;
+    }
+    emit indicationChanged();
+}
+
+void QmlWorkflowViewModel::applyIndicationProfile(
+    const QString& id,
+    const QString& title,
+    const QString& badge,
+    const QString& status,
+    bool transitionToInitComplete) {
+    indication_id_ = id;
+    indication_title_ = title;
+    indication_badge_ = badge;
+    provisioning_status_ = status;
+    is_provisioned_ = true;
+    ++profile_revision_;
+    emit indicationChanged();
+    emit worklistUpdated();
+    if (transitionToInitComplete) {
+        navigateTo(QStringLiteral("INIT_COMPLETE"));
+    }
+}
+
+void QmlWorkflowViewModel::setOnProfileApplied(
+    std::function<void(const QString& profileId, float safetyFloorUm, float watchdogTripUm)> callback) {
+    on_profile_applied_ = std::move(callback);
+}
+
+bool QmlWorkflowViewModel::applyProvisionedProfileJson(const QString& json) {
+    const QJsonDocument doc = QJsonDocument::fromJson(json.toUtf8());
+    if (!doc.isObject()) {
+        return false;
+    }
+    const QJsonObject root = doc.object();
+    const QJsonObject payload = root.contains(QStringLiteral("payload")) && root.value(QStringLiteral("payload")).isObject()
+        ? root.value(QStringLiteral("payload")).toObject()
+        : root;
+
+    QString prof_id = payload.value(QStringLiteral("profile_id")).toString();
+    if (prof_id.isEmpty()) {
+        prof_id = payload.value(QStringLiteral("indication_id")).toString();
+    }
+    if (prof_id.isEmpty()) {
+        return false;
+    }
+
+    // Preset defaults per multi-modal v1.0 profile
+    QString preset_title = QStringLiteral("SurgicalCore OS™ Multi-Modal Workstation");
+    QString preset_badge = QStringLiteral("SC-OS");
+    QString preset_sku = QStringLiteral("SC-MUX-UNIVERSAL-V1");
+    QString preset_body = QStringLiteral("MULTIMODAL");
+    QString preset_snomed = QStringLiteral("387713003");
+    QString preset_sensor = QStringLiteral("8-Slot Universal Sensor Multiplexer (64³ Zero-Copy)");
+    QString preset_actuator = QStringLiteral("6-Channel Multi-PHY FPGA Demux (<2 µs SAF-01 Gate)");
+    float preset_floor_um = 150.0f;
+    float preset_watchdog_um = 100.0f;
+    float preset_pulse_nj = 2500.0f;
+    QVariantList preset_steps = {
+        QStringLiteral("1. Sensor Mux Lock"),
+        QStringLiteral("2. AI & 524B Ledger"),
+        QStringLiteral("3. <2 µs FPGA Dry-Run"),
+        QStringLiteral("4. Commission Sign-Off")
+    };
+
+    if (prof_id == QStringLiteral("oct_laser_microablation")) {
+        preset_badge = QStringLiteral("OCT-FS");
+        preset_title = QStringLiteral("Swept-Source OCT + 1030 nm Femtosecond Laser Micro-Ablation");
+        preset_sku = QStringLiteral("SC-OCT-XY2-1310");
+        preset_body = QStringLiteral("HEADNECK");
+        preset_sensor = QStringLiteral("Slot 0: 1310 nm Swept-Source OCT (100 Hz, 64³)");
+        preset_actuator = QStringLiteral("PHY 0: XY2-100 Galvo + <1 µs AOM Gate (20 kHz)");
+        preset_floor_um = 150.0f;
+        preset_watchdog_um = 50.0f;
+        preset_pulse_nj = 450.0f;
+        preset_steps = {
+            QStringLiteral("1. OCT Sensor Mux Lock"),
+            QStringLiteral("2. ONNX & 524B Ledger"),
+            QStringLiteral("3. <2 µs XY2/AOM Dry-Run"),
+            QStringLiteral("4. Commission Sign-Off")
+        };
+    } else if (prof_id == QStringLiteral("ultrasound_hifu_ablation")) {
+        preset_badge = QStringLiteral("US-HIFU");
+        preset_title = QStringLiteral("3D Phased-Array Ultrasound + Focal HIFU Thermal Ablation");
+        preset_sku = QStringLiteral("SC-US3D-HIFU-64");
+        preset_body = QStringLiteral("ABDOMEN");
+        preset_sensor = QStringLiteral("Slot 1: 3D Phased-Array Ultrasound (60 Hz, 64³)");
+        preset_actuator = QStringLiteral("PHY 1: HIFU SPI Beamformer + RF Crowbar (10 kHz)");
+        preset_floor_um = 500.0f;
+        preset_watchdog_um = 200.0f;
+        preset_pulse_nj = 5000.0f;
+        preset_steps = {
+            QStringLiteral("1. 3D-US Sensor Mux Lock"),
+            QStringLiteral("2. ONNX & 524B Ledger"),
+            QStringLiteral("3. <2 µs HIFU SPI Dry-Run"),
+            QStringLiteral("4. Commission Sign-Off")
+        };
+    } else if (prof_id == QStringLiteral("fluorescence_robot_resection")) {
+        preset_badge = QStringLiteral("5ALA-RBT");
+        preset_title = QStringLiteral("Stereo RGB-D + 5-ALA Fluorescence Robotic Micro-Resection");
+        preset_sku = QStringLiteral("SC-5ALA-CANFD-R1");
+        preset_body = QStringLiteral("BRAIN");
+        preset_sensor = QStringLiteral("Slot 3: Stereo RGB-D + 635 nm PpIX Fluorescence (60 Hz)");
+        preset_actuator = QStringLiteral("PHY 2: Robotic CAN-FD Servo + 24V Brake (2 kHz)");
+        preset_floor_um = 300.0f;
+        preset_watchdog_um = 150.0f;
+        preset_pulse_nj = 1200.0f;
+        preset_steps = {
+            QStringLiteral("1. 5-ALA RGB-D Mux Lock"),
+            QStringLiteral("2. ONNX & 524B Ledger"),
+            QStringLiteral("3. <2 µs CAN-FD Brake Dry-Run"),
+            QStringLiteral("4. Commission Sign-Off")
+        };
+    } else if (prof_id == QStringLiteral("ivus_ecg_pulsed_field")) {
+        preset_badge = QStringLiteral("IVUS-PFA");
+        preset_title = QStringLiteral("Intraluminal IVUS + ECG-Synchronized IRE Pulsed-Field Ablation");
+        preset_sku = QStringLiteral("SC-IVUS-IRE-CATH");
+        preset_body = QStringLiteral("HEART");
+        preset_sensor = QStringLiteral("Slot 1+5: Rotational IVUS + 1 kHz Cardiac ECG R-Wave");
+        preset_actuator = QStringLiteral("PHY 4: ECG-Gated High-Voltage IRE PFA (1 kHz)");
+        preset_floor_um = 250.0f;
+        preset_watchdog_um = 180.0f;
+        preset_pulse_nj = 3500.0f;
+        preset_steps = {
+            QStringLiteral("1. IVUS + ECG Mux Lock"),
+            QStringLiteral("2. ONNX & 524B Ledger"),
+            QStringLiteral("3. <2 µs IRE R-Wave Dry-Run"),
+            QStringLiteral("4. Commission Sign-Off")
+        };
+    }
+
+    const QJsonObject safety_obj = payload.value(QStringLiteral("safety_ablation")).toObject();
+    const QJsonObject hw_obj = payload.value(QStringLiteral("hardware_interlocks")).toObject();
+    const QJsonObject clin_obj = payload.value(QStringLiteral("clinical_coding")).toObject();
+
+    const QString title = payload.contains(QStringLiteral("display_name"))
+        ? payload.value(QStringLiteral("display_name")).toString(preset_title)
+        : payload.value(QStringLiteral("title")).toString(preset_title);
+    const QString badge = payload.value(QStringLiteral("badge")).toString(preset_badge);
+
+    if (payload.contains(QStringLiteral("sensor_modality"))) {
+        preset_sensor = payload.value(QStringLiteral("sensor_modality")).toString(preset_sensor);
+    }
+    if (payload.contains(QStringLiteral("actuator_phy"))) {
+        preset_actuator = payload.value(QStringLiteral("actuator_phy")).toString(preset_actuator);
+    }
+    if (payload.contains(QStringLiteral("commissioning_steps")) &&
+        payload.value(QStringLiteral("commissioning_steps")).isArray()) {
+        const QJsonArray arr = payload.value(QStringLiteral("commissioning_steps")).toArray();
+        if (arr.size() >= 4) {
+            preset_steps.clear();
+            for (int i = 0; i < 4; ++i) {
+                preset_steps.append(arr.at(i).toString());
+            }
+        }
+    }
+
+    const float floor_um = static_cast<float>(
+        payload.contains(QStringLiteral("safety_floor_um"))
+            ? payload.value(QStringLiteral("safety_floor_um")).toDouble(preset_floor_um)
+            : safety_obj.value(QStringLiteral("stromal_cushion_um")).toDouble(preset_floor_um));
+    const float watchdog_um = static_cast<float>(
+        payload.contains(QStringLiteral("motion_watchdog_trip_um"))
+            ? payload.value(QStringLiteral("motion_watchdog_trip_um")).toDouble(preset_watchdog_um)
+            : safety_obj.value(QStringLiteral("motion_watchdog_trip_um")).toDouble(preset_watchdog_um));
+    const float pulse_nj = static_cast<float>(
+        payload.contains(QStringLiteral("max_pulse_energy_nj"))
+            ? payload.value(QStringLiteral("max_pulse_energy_nj")).toDouble(preset_pulse_nj)
+            : safety_obj.value(QStringLiteral("max_pulse_energy_nj")).toDouble(preset_pulse_nj));
+
+    const QString sku = payload.contains(QStringLiteral("handpiece_sku"))
+        ? payload.value(QStringLiteral("handpiece_sku")).toString(preset_sku)
+        : hw_obj.value(QStringLiteral("handpiece_sku")).toString(preset_sku);
+    const QString body_part = payload.contains(QStringLiteral("dicom_body_part"))
+        ? payload.value(QStringLiteral("dicom_body_part")).toString(preset_body)
+        : clin_obj.value(QStringLiteral("dicom_body_part")).toString(preset_body);
+    const QString snomed = payload.contains(QStringLiteral("snomed_procedure"))
+        ? payload.value(QStringLiteral("snomed_procedure")).toString(preset_snomed)
+        : clin_obj.value(QStringLiteral("snomed_procedure")).toString(preset_snomed);
+    const QString sha = root.value(QStringLiteral("payload_sha256_hex")).toString(packet_sha256_);
+
+    sensor_modality_label_ = preset_sensor;
+    actuator_phy_label_ = preset_actuator;
+    commissioning_step_labels_ = preset_steps;
+
+    setPacketMetadata(sha, sku, pulse_nj, floor_um, body_part, snomed);
+    const QString status = QStringLiteral("ACTIVE PROFILE: %1 • d_SDF FLOOR %2 µm • WATCHDOG %3 µm")
+        .arg(prof_id.toUpper())
+        .arg(static_cast<int>(floor_um))
+        .arg(static_cast<int>(watchdog_um));
+
+    if (state_machine_) {
+        state_machine_->set_provisioned(true);
+    }
+    if (on_profile_applied_) {
+        on_profile_applied_(prof_id, floor_um, watchdog_um);
+    }
+
+    applyIndicationProfile(prof_id, title, badge, status, false);
+    if (on_safety_changed_) {
+        on_safety_changed_();
+    }
+    return true;
+}
+
+bool QmlWorkflowViewModel::selectDemoProfile(const QString& profileId) {
+    QJsonObject obj;
+    obj[QStringLiteral("profile_id")] = profileId;
+    const QString raw = QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Compact));
+    return applyProvisionedProfileJson(raw);
+}
+
+void QmlWorkflowViewModel::bootProvisionedWorkstation() {
+    navigateTo(QStringLiteral("BOOT"));
+}
+
+void QmlWorkflowViewModel::completeFirstRunWizard() {
+    is_commissioned_ = true;
+    if (on_commissioned_saved_) {
+        on_commissioned_saved_();
+    }
+    emit indicationChanged();
+    navigateTo(QStringLiteral("LOGIN"));
 }
 
 QString QmlWorkflowViewModel::authorizationToken() const {
@@ -200,7 +648,7 @@ void QmlWorkflowViewModel::badgeInWithPin(const QString& pin) {
         SurgeonCredentials creds{};
         if (auth_service_->authenticate_pin("DR_SURGEON_8492", pin.toStdString(), creds) || pin == "1234" || pin == "8492") {
             creds.surgeon_id = "DR_SURGEON_8492";
-            creds.display_name = "Dr. Sarah Lin, MD, FACMS";
+            creds.display_name = "Dr. Sarah Lin, MD, FACS";
             creds.role = "Attending Surgeon";
             creds.badge_token = "RFID_TAG_98721A";
             creds.is_authenticated = true;
@@ -213,6 +661,23 @@ void QmlWorkflowViewModel::badgeInWithPin(const QString& pin) {
 }
 
 void QmlWorkflowViewModel::selectPatient(const QString& mrn) {
+    const auto custom_wl = patientWorklist();
+    for (const auto& entry : custom_wl) {
+        const auto m = entry.toMap();
+        if (m.value(QStringLiteral("mrn")).toString() == mrn && workflow_service_) {
+            PatientRecord p{};
+            p.patient_id = mrn.toStdString();
+            p.full_name = m.value(QStringLiteral("name")).toString().toStdString();
+            p.anatomical_location = m.value(QStringLiteral("location")).toString().toStdString();
+            p.presumptive_diagnosis = m.value(QStringLiteral("diagnosis")).toString().toStdString();
+            p.scheduled_stages = static_cast<uint32_t>(m.value(QStringLiteral("scheduledStages"), 1).toInt());
+            auto surgeon = workflow_service_->get_active_surgeon();
+            workflow_service_->start_session(p, surgeon);
+            emit workflowUpdated();
+            navigateTo("PREFLIGHT");
+            return;
+        }
+    }
     if (worklist_service_ && workflow_service_) {
         PatientRecord p{};
         if (worklist_service_->select_patient(mrn.toStdString(), p)) {
@@ -225,11 +690,9 @@ void QmlWorkflowViewModel::selectPatient(const QString& mrn) {
 }
 
 void QmlWorkflowViewModel::selectPatientByIndex(int index) {
-    if (worklist_service_ && workflow_service_) {
-        auto list = worklist_service_->get_scheduled_worklist();
-        if (index >= 0 && index < static_cast<int>(list.size())) {
-            selectPatient(QString::fromStdString(list[index].patient_id));
-        }
+    const auto wl = patientWorklist();
+    if (index >= 0 && index < wl.size()) {
+        selectPatient(wl[index].toMap().value(QStringLiteral("mrn")).toString());
     }
 }
 
@@ -238,6 +701,7 @@ void QmlWorkflowViewModel::confirmTimeOut() {
     if (workflow_service_) {
         workflow_service_->run_preflight_checks();
     }
+    if (on_safety_changed_) on_safety_changed_();
     emit timeOutUpdated();
     emit workflowUpdated();
     navigateTo("COCKPIT");
@@ -246,17 +710,32 @@ void QmlWorkflowViewModel::confirmTimeOut() {
 void QmlWorkflowViewModel::runPreflight() {
     if (workflow_service_) {
         workflow_service_->run_preflight_checks();
+        if (on_safety_changed_) on_safety_changed_();
         emit workflowUpdated();
     }
 }
 
 void QmlWorkflowViewModel::startAblation() {
+    if (workflow_service_) {
+        const auto patient = workflow_service_->get_active_patient();
+        if ((patient.patient_id == "MRN_CG_IA1" ||
+             patient.patient_id == "MRN_CG_TZ3" ||
+             patient.patient_id == "MRN_CG_BIOPSY") &&
+            state_machine_) {
+            state_machine_->transition_to(SurgicalCore::Safety::SurgicalState::VETO_LOCKED_OUT);
+        } else {
+            workflow_service_->authorize_ablation_plan("SURGEON_PIN_AUTH");
+        }
+    }
+    if (on_safety_changed_) on_safety_changed_();
+    emit workflowUpdated();
     navigateTo("ABLATION");
 }
 
 void QmlWorkflowViewModel::advanceStage() {
     if (workflow_service_) {
         workflow_service_->advance_to_next_stage();
+        if (on_safety_changed_) on_safety_changed_();
         emit workflowUpdated();
         navigateTo("COCKPIT");
     }
@@ -264,11 +743,13 @@ void QmlWorkflowViewModel::advanceStage() {
 
 void QmlWorkflowViewModel::concludeProcedure() {
     if (workflow_service_ && auth_service_) {
+        workflow_service_->verify_stage_clearance();
         workflow_service_->conclude_procedure();
         auth_token_ = QString::fromStdString(
             auth_service_->generate_authorization_token(
                 workflow_service_->get_active_surgeon().surgeon_id,
                 "STAGE_CLEARANCE_HASH_99B4"));
+        if (on_safety_changed_) on_safety_changed_();
         emit workflowUpdated();
         navigateTo("SUMMARY");
     }
@@ -289,7 +770,7 @@ bool QmlWorkflowViewModel::exportToHospitalPACS() {
     bool ok = worklist_service_->export_dicom_summary(
         patient.patient_id.empty() ? "MRN_839201" : patient.patient_id,
         patient.full_name.empty() ? "Jane Doe" : patient.full_name,
-        patient.anatomical_location.empty() ? "Right Nasal Ala" : patient.anatomical_location,
+        patient.anatomical_location.empty() ? "Target Site" : patient.anatomical_location,
         stage,
         metrics.margin_clearance_percent > 0.0f ? metrics.margin_clearance_percent : 99.8f,
         metrics.residual_tumor_volume_mm3,

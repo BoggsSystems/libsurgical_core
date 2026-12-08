@@ -27,6 +27,8 @@ pub struct ClinicalStageExportRequest {
     pub dim_x: c_uint,
     pub dim_y: c_uint,
     pub dim_z: c_uint,
+    pub procedure_snomed_code: *const c_char,
+    pub report_loinc_code: *const c_char,
 }
 
 #[repr(C)]
@@ -45,6 +47,16 @@ fn copy_str_to_c_buf(src: &str, dst: &mut [c_char]) {
         dst[i] = bytes[i] as c_char;
     }
     dst[copy_len] = 0;
+}
+
+unsafe fn opt_non_empty_cstr(ptr: *const c_char) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    match CStr::from_ptr(ptr).to_str() {
+        Ok(s) if !s.trim().is_empty() => Some(s.to_string()),
+        _ => None,
+    }
 }
 
 #[no_mangle]
@@ -145,6 +157,9 @@ pub unsafe extern "C" fn surgical_clinical_export_stage(
         slice::from_raw_parts(volume_bytes, volume_len)
     };
 
+    let procedure_snomed_code = opt_non_empty_cstr(req_ref.procedure_snomed_code);
+    let report_loinc_code = opt_non_empty_cstr(req_ref.report_loinc_code);
+
     let stage_req = StageExportRequest {
         patient_id,
         surgeon_id,
@@ -155,6 +170,8 @@ pub unsafe extern "C" fn surgical_clinical_export_stage(
         dim_x: req_ref.dim_x,
         dim_y: req_ref.dim_y,
         dim_z: req_ref.dim_z,
+        procedure_snomed_code,
+        report_loinc_code,
     };
 
     match repo_ref.export_stage(stage_req, volume_slice) {

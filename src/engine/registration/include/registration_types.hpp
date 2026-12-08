@@ -204,7 +204,7 @@ struct RigidTransform {
 
 // Biomechanical elastic tissue parameters
 struct BiomechanicalParams {
-    float youngs_modulus_kpa{50.0f};      // Typical human skin: 20 - 100 kPa
+    float youngs_modulus_kpa{50.0f};      // Typical soft biological tissue: 10 - 150 kPa
     float poissons_ratio{0.48f};          // Nearly incompressible biological tissue
     float respiration_freq_hz{0.20f};     // 12 breaths / min = 0.20 Hz
     float regularizer_lambda{0.01f};      // Spline bending energy penalty

@@ -20,6 +20,16 @@ Rectangle {
         }
     }
 
+    Timer {
+        id: plumeFlushTimer
+        interval: 250
+        repeat: true
+        running: root.safetyViewModel && root.safetyViewModel.isPlumeFlushActive
+        onTriggered: {
+            if (root.safetyViewModel) root.safetyViewModel.stepPostAblationPlumeFlush();
+        }
+    }
+
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: 24
@@ -44,14 +54,16 @@ Rectangle {
 
             Column {
                 Text {
-                    text: "SURGICAL LASER ABLATION EXECUTION - 20 kHz HIGH-REPETITION RESECTION"
+                    text: root.workflowViewModel
+                          ? (root.workflowViewModel.indicationBadge + " • " + root.workflowViewModel.actuatorPhyLabel.toUpperCase())
+                          : "MULTI-PHY FPGA ACTUATION & <2 µs SAF-01 INTERLOCK EXECUTION"
                     font.pixelSize: 16
                     font.bold: true
                     color: "#f8fafc"
-                    font.letterSpacing: 1.2
+                    font.letterSpacing: 1.1
                 }
                 Text {
-                    text: root.workflowViewModel ? ("Target: " + root.workflowViewModel.anatomicalLocation + " | Patient: " + root.workflowViewModel.patientName + " (" + root.workflowViewModel.patientMRN + ")") : ""
+                    text: root.workflowViewModel ? ("Target: " + root.workflowViewModel.anatomicalLocation + " | Case: " + root.workflowViewModel.patientName + " (" + root.workflowViewModel.patientMRN + ")") : ""
                     font.pixelSize: 12
                     color: "#38bdf8"
                 }
@@ -77,7 +89,13 @@ Rectangle {
                         }
                     }
                     Text {
-                        text: (root.safetyViewModel && root.safetyViewModel.isMotionTripped) ? "SAFETY TRIP" : ((root.safetyViewModel && root.safetyViewModel.isLaserFiring) ? "EMITTING ACTIVE" : "LASER ARMED")
+                        text: (root.safetyViewModel && root.safetyViewModel.isVetoLocked)
+                              ? "SAFETY VETO"
+                              : ((root.safetyViewModel && (root.safetyViewModel.isMotionTripped || root.safetyViewModel.isFpgaFaultLatched))
+                                 ? "SAF-01 TRIP"
+                                 : ((root.safetyViewModel && root.safetyViewModel.isLaserFiring)
+                                    ? "EMITTING ACTIVE"
+                                    : ((root.safetyViewModel && root.safetyViewModel.isLaserArmed) ? "GATE ARMED" : "SAF-01 SAFE")))
                         color: "#f8fafc"; font.bold: true; font.pixelSize: 11
                     }
                 }
@@ -90,6 +108,13 @@ Rectangle {
                     if (root.workflowViewModel) root.workflowViewModel.navigateTo("COCKPIT");
                 }
             }
+        }
+
+        // Compact RUO Multi-Modal Profile & <2 us FPGA Fault-Injection Bar
+        RuoControlBar {
+            Layout.fillWidth: true
+            workflowViewModel: root.workflowViewModel
+            safetyViewModel: root.safetyViewModel
         }
 
         // Main Center Area: Simulated Galvo Scanning Visualizer + Telemetry
@@ -112,9 +137,19 @@ Rectangle {
                     anchors.margins: 16
                     spacing: 12
 
-                    Text {
-                        text: "COAXIAL LASER DELIVERY & REAL-TIME CAVITATION FEEDBACK"
-                        color: "#94a3b8"; font.bold: true; font.pixelSize: 11
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Text {
+                            text: "4×4 PIEZO MOSAIC (5.5 mm TILES · 500 µm OVERLAP) & CAVITATION FEEDBACK"
+                            color: "#94a3b8"; font.bold: true; font.pixelSize: 11
+                        }
+                        Item { Layout.fillWidth: true }
+                        Text {
+                            text: root.workflowViewModel ? root.workflowViewModel.tzClassificationText : ""
+                            color: (root.workflowViewModel && root.workflowViewModel.tzClassificationText.indexOf("VETO") !== -1) ? "#f87171" : "#34d399"
+                            font.bold: true
+                            font.pixelSize: 11
+                        }
                     }
 
                     // Resection Canvas
@@ -136,7 +171,7 @@ Rectangle {
                             var cx = width / 2;
                             var cy = height / 2;
 
-                            // Outer skin tissue background
+                            // Outer surgical tissue bed background
                             ctx.fillStyle = "#1e293b";
                             ctx.beginPath();
                             ctx.arc(cx, cy, Math.min(cx, cy) * 0.8, 0, Math.PI * 2);
@@ -154,6 +189,45 @@ Rectangle {
                             var prog = (root.safetyViewModel ? root.safetyViewModel.ablationProgress : 0);
                             var isFiring = (root.safetyViewModel && root.safetyViewModel.isLaserFiring);
                             var isTripped = (root.safetyViewModel && root.safetyViewModel.isMotionTripped);
+                            var activeTile = (root.safetyViewModel ? root.safetyViewModel.activeTileIndex : 0);
+
+                            // Internal 2-Axis Piezo 4x4 Mosaic Sub-Field Grid Overlay (stationary 28mm skirt)
+                            var gridSpan = Math.min(cx, cy) * 1.10;
+                            var cell = gridSpan / 4.0;
+                            var gx0 = cx - gridSpan / 2.0;
+                            var gy0 = cy - gridSpan / 2.0;
+                            for (var rIdx = 0; rIdx < 4; ++rIdx) {
+                                for (var cIdx = 0; cIdx < 4; ++cIdx) {
+                                    var boustroCol = (rIdx % 2 === 0) ? cIdx : (3 - cIdx);
+                                    var seqNum = rIdx * 4 + cIdx + 1;
+                                    var tx = gx0 + boustroCol * cell;
+                                    var ty = gy0 + rIdx * cell;
+                                    if (seqNum < activeTile || prog >= 100.0) {
+                                        ctx.fillStyle = "rgba(16, 185, 129, 0.16)";
+                                        ctx.fillRect(tx, ty, cell, cell);
+                                    } else if (seqNum === activeTile && activeTile > 0) {
+                                        ctx.fillStyle = "rgba(56, 189, 248, 0.22)";
+                                        ctx.fillRect(tx, ty, cell, cell);
+                                    }
+                                    ctx.strokeStyle = "rgba(148, 163, 184, 0.28)";
+                                    ctx.lineWidth = 1;
+                                    ctx.strokeRect(tx, ty, cell, cell);
+                                }
+                            }
+
+                            // 635 nm Biopsy Aiming Reticle (if active or MRN_CG_BIOPSY defer hold)
+                            if ((root.safetyViewModel && root.safetyViewModel.aimingReticleActive) ||
+                                (root.workflowViewModel && root.workflowViewModel.patientMRN === "MRN_CG_BIOPSY")) {
+                                var rx = cx + cell * 0.65;
+                                var ry = cy - cell * 0.55;
+                                ctx.strokeStyle = "#ef4444";
+                                ctx.lineWidth = 2;
+                                ctx.beginPath();
+                                ctx.arc(rx, ry, 14, 0, Math.PI * 2);
+                                ctx.moveTo(rx - 20, ry); ctx.lineTo(rx + 20, ry);
+                                ctx.moveTo(rx, ry - 20); ctx.lineTo(rx, ry + 20);
+                                ctx.stroke();
+                            }
 
                             // Ablation Crater formation
                             var craterRadius = (Math.min(cx, cy) * 0.55) * (prog / 100.0);
@@ -221,23 +295,29 @@ Rectangle {
                         color: "#94a3b8"; font.bold: true; font.pixelSize: 11
                     }
 
-                    // Progress Metrics Card
+                    // Progress & Two-Gear Adaptive Metrics Card
                     Rectangle {
                         Layout.fillWidth: true
-                        height: 120
+                        implicitHeight: progCol.implicitHeight + 24
                         color: "#020617"
                         radius: 8
-                        border.color: "#1e293b"
+                        border.color: (root.safetyViewModel && root.safetyViewModel.isFeatheringGear) ? "#059669" : "#1e293b"
 
                         ColumnLayout {
+                            id: progCol
                             anchors.fill: parent
-                            anchors.margins: 14
-                            spacing: 8
+                            anchors.margins: 12
+                            spacing: 7
 
                             RowLayout {
+                                Layout.fillWidth: true
                                 Text { text: "Stage Ablation Progress:"; color: "#94a3b8"; font.pixelSize: 12 }
                                 Item { Layout.fillWidth: true }
-                                Text { text: (root.safetyViewModel ? root.safetyViewModel.ablationProgress.toFixed(1) : "0.0") + " %"; color: "#38bdf8"; font.bold: true; font.pixelSize: 14 }
+                                Text {
+                                    text: (root.safetyViewModel ? root.safetyViewModel.ablationProgress.toFixed(1) : "0.0") + " %  (~" +
+                                          (root.safetyViewModel ? root.safetyViewModel.remainingChairMinutes.toFixed(1) : "4.1") + " min rem)"
+                                    color: "#38bdf8"; font.bold: true; font.pixelSize: 13
+                                }
                             }
 
                             ProgressBar {
@@ -249,15 +329,51 @@ Rectangle {
                                         width: parent.parent.visualPosition * parent.parent.width
                                         height: parent.parent.height
                                         radius: 4
-                                        color: (root.safetyViewModel && root.safetyViewModel.isMotionTripped) ? "#ef4444" : "#0284c7"
+                                        color: (root.safetyViewModel && root.safetyViewModel.isMotionTripped)
+                                            ? "#ef4444"
+                                            : ((root.safetyViewModel && root.safetyViewModel.isFeatheringGear) ? "#10b981" : "#0284c7")
                                     }
                                 }
                             }
 
                             RowLayout {
-                                Text { text: "Cavitation Depth (Z):"; color: "#94a3b8"; font.pixelSize: 12 }
+                                Layout.fillWidth: true
+                                Text { text: "Crater Floor (1310nm Refocus):"; color: "#94a3b8"; font.pixelSize: 12 }
                                 Item { Layout.fillWidth: true }
-                                Text { text: (root.safetyViewModel ? root.safetyViewModel.craterDepthMm.toFixed(3) : "0.000") + " mm"; color: "#10b981"; font.bold: true; font.pixelSize: 13 }
+                                Text {
+                                    text: (root.safetyViewModel ? root.safetyViewModel.craterDepthMm.toFixed(3) : "0.000") +
+                                          " mm · Tile " + (root.safetyViewModel ? root.safetyViewModel.activeTileIndex : 0) + "/16"
+                                    color: "#10b981"; font.bold: true; font.pixelSize: 12
+                                }
+                            }
+
+                            Rectangle {
+                                Layout.fillWidth: true
+                                implicitHeight: gearText.implicitHeight + 10
+                                radius: 5
+                                color: (root.safetyViewModel && root.safetyViewModel.isFeatheringGear) ? "#064e3b" : "#0c4a6e"
+                                border.color: (root.safetyViewModel && root.safetyViewModel.isFeatheringGear) ? "#10b981" : "#0284c7"
+                                Text {
+                                    id: gearText
+                                    anchors.centerIn: parent
+                                    text: root.safetyViewModel
+                                        ? root.safetyViewModel.ablationGearText
+                                        : "GEAR 1: 1.0 MHz BULK CLEARANCE (2.5 µJ)"
+                                    color: "#f8fafc"
+                                    font.pixelSize: 10
+                                    font.bold: true
+                                    font.family: "Menlo"
+                                }
+                            }
+
+                            Text {
+                                Layout.fillWidth: true
+                                text: "AOM: " + (root.safetyViewModel ? root.safetyViewModel.aomStateText : "BLANKED (<1µs)") +
+                                      " | Blade: " + (root.safetyViewModel ? root.safetyViewModel.shutterStateText : "DROPPED_SAFE") +
+                                      " | Purge: " + (root.safetyViewModel ? root.safetyViewModel.dryGasPurgeLMin.toFixed(1) : "1.4") + " L/min"
+                                color: "#94a3b8"
+                                font.family: "Menlo"
+                                font.pixelSize: 10
                             }
                         }
                     }
@@ -297,7 +413,10 @@ Rectangle {
                             }
 
                             Button {
-                                text: (root.safetyViewModel && root.safetyViewModel.isFootPedalPressed) ? "Release" : "Press Pedal"
+                                text: (root.safetyViewModel && root.safetyViewModel.isVetoLocked)
+                                      ? "Veto Locked"
+                                      : ((root.safetyViewModel && root.safetyViewModel.isFootPedalPressed) ? "Release" : "Press Pedal")
+                                enabled: root.safetyViewModel && !root.safetyViewModel.isVetoLocked && !root.safetyViewModel.isMotionTripped
                                 onClicked: {
                                     if (root.safetyViewModel) {
                                         root.safetyViewModel.setFootPedal(!root.safetyViewModel.isFootPedalPressed);
@@ -312,28 +431,30 @@ Rectangle {
                         }
                     }
 
-                    // HIL Motion Injection Test
+                    // Active Motion Stabilization & Residual Watchdog
                     Rectangle {
                         Layout.fillWidth: true
-                        height: 90
+                        implicitHeight: motionCol.implicitHeight + 24
                         color: (root.safetyViewModel && root.safetyViewModel.isMotionTripped) ? "#7f1d1d" : "#020617"
                         radius: 8
                         border.color: (root.safetyViewModel && root.safetyViewModel.isMotionTripped) ? "#ef4444" : "#334155"
 
                         ColumnLayout {
+                            id: motionCol
                             anchors.fill: parent
                             anchors.margins: 12
                             spacing: 6
 
                             RowLayout {
+                                Layout.fillWidth: true
                                 spacing: 6
                                 CockpitIcon {
-                                    name: "warning"
+                                    name: (root.safetyViewModel && root.safetyViewModel.isMotionTripped) ? "warning" : "check"
                                     size: 16
-                                    color: (root.safetyViewModel && root.safetyViewModel.isMotionTripped) ? "#ef4444" : "#f59e0b"
+                                    color: (root.safetyViewModel && root.safetyViewModel.isMotionTripped) ? "#ef4444" : "#10b981"
                                 }
                                 Text {
-                                    text: "Motion Watchdog Test (Sub-50 µs Trip):"
+                                    text: "Docked Servo Stabilization (Residual Limit " + (root.safetyViewModel ? root.safetyViewModel.watchdogLimitUm.toFixed(0) : "20") + " µm):"
                                     color: (root.safetyViewModel && root.safetyViewModel.isMotionTripped) ? "#fca5a5" : "#94a3b8"
                                     font.bold: true
                                     font.pixelSize: 11
@@ -347,20 +468,38 @@ Rectangle {
                                 }
                             }
 
+                            Text {
+                                Layout.fillWidth: true
+                                text: (root.safetyViewModel ? root.safetyViewModel.skirtSealSummary : "4/4 Skirt [26, 25, 25, 26 mmHg]") +
+                                      " | Breath/Pulse: " + (root.safetyViewModel ? root.safetyViewModel.rawPatientMotionUm.toFixed(1) : "0.0") +
+                                      " µm − Galvo " + (root.safetyViewModel ? root.safetyViewModel.galvoCompensationUm.toFixed(1) : "0.0") + " µm"
+                                color: "#38bdf8"
+                                font.family: "Menlo"
+                                font.pixelSize: 10
+                            }
+
                             RowLayout {
                                 Layout.fillWidth: true
                                 spacing: 8
 
                                 Button {
                                     Layout.fillWidth: true
-                                    text: "Inject Motion (250 µm)"
+                                    text: "Breath/Pulse (75 µm)"
                                     onClicked: {
-                                        if (root.safetyViewModel) root.safetyViewModel.injectPatientMotion(250.0);
+                                        if (root.safetyViewModel) root.safetyViewModel.simulatePhysiologicalBreathPulse(75.0);
                                     }
                                 }
 
                                 Button {
-                                    Layout.preferredWidth: 100
+                                    Layout.fillWidth: true
+                                    text: "Cough/Slip (+25 µm)"
+                                    onClicked: {
+                                        if (root.safetyViewModel) root.safetyViewModel.injectPatientMotion(25.0);
+                                    }
+                                }
+
+                                Button {
+                                    Layout.preferredWidth: 90
                                     visible: root.safetyViewModel && root.safetyViewModel.isMotionTripped
                                     text: "Reset Trip"
                                     onClicked: {
@@ -373,21 +512,59 @@ Rectangle {
 
                     Item { Layout.fillHeight: true }
 
-                    // Complete & Verify Button
+                    // Sealed 5.0s Post-Actuation ULPA Aerosol Purge Interlock Banner
+                    Rectangle {
+                        Layout.fillWidth: true
+                        visible: root.safetyViewModel ? (root.safetyViewModel.ablationProgress >= 100.0) : false
+                        implicitHeight: flushCol.implicitHeight + 18
+                        radius: 8
+                        color: (root.safetyViewModel && root.safetyViewModel.isSafeToUndock) ? "#064e3b" : "#451a03"
+                        border.color: (root.safetyViewModel && root.safetyViewModel.isSafeToUndock) ? "#10b981" : "#f59e0b"
+
+                        ColumnLayout {
+                            id: flushCol
+                            anchors.fill: parent
+                            anchors.margins: 9
+                            spacing: 4
+                            Text {
+                                Layout.fillWidth: true
+                                text: (root.safetyViewModel && root.safetyViewModel.isSafeToUndock)
+                                    ? ("ULPA AEROSOL PURGE COMPLETE (" + root.safetyViewModel.plumeTurnovers.toFixed(1) + "× Turnovers) — MANIFOLD VENT UNLOCKED")
+                                    : ("PURGING AEROSOL PLUME (" +
+                                       (root.safetyViewModel ? root.safetyViewModel.plumeFlushSecondsLeft.toFixed(1) : "5.0") +
+                                       "s · " + (root.safetyViewModel ? root.safetyViewModel.plumeTurnovers.toFixed(1) : "0.0") +
+                                       "× / 12×) — MANIFOLD VENT LOCKED")
+                                color: "#f8fafc"
+                                font.bold: true
+                                font.pixelSize: 10
+                                font.family: "Menlo"
+                            }
+                        }
+                    }
+
+                    // Complete & Verify Button (gated by 5.0s ULPA Purge, or Forensic Export on Veto)
                     Button {
                         id: finishBtn
                         Layout.fillWidth: true
                         Layout.preferredHeight: 52
-                        enabled: root.safetyViewModel && root.safetyViewModel.ablationProgress >= 100.0 && !root.safetyViewModel.isMotionTripped
+                        enabled: root.safetyViewModel &&
+                                 (root.safetyViewModel.isVetoLocked ||
+                                  (root.safetyViewModel.ablationProgress >= 100.0 &&
+                                   root.safetyViewModel.isSafeToUndock &&
+                                   !root.safetyViewModel.isMotionTripped))
                         contentItem: RowLayout {
                             spacing: 10
                             anchors.centerIn: parent
                             Text {
-                                text: "TRIGGER RESCAN & VERIFY CLEARANCE"
+                                text: (root.safetyViewModel && root.safetyViewModel.isVetoLocked)
+                                      ? (root.workflowViewModel ? root.workflowViewModel.vetoReasonBadge : "BRIGHT-LINE SAFETY VETO LOCKED — EXPORT 524B LEDGER")
+                                      : ((root.safetyViewModel && root.safetyViewModel.isPlumeFlushActive)
+                                         ? "PURGING SEALED MANIFOLD BEFORE UNDOCK..."
+                                         : "SAFE TO UNDOCK — ARCHIVE 3D DIGITAL RECORD")
                                 color: finishBtn.enabled ? "#ffffff" : "#64748b"
                                 font.bold: true
-                                font.pixelSize: 13
-                                font.letterSpacing: 1
+                                font.pixelSize: 12
+                                font.letterSpacing: 0.8
                             }
                             CockpitIcon {
                                 name: "arrow_right"

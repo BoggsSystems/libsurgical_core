@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <array>
 #include <cassert>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -72,7 +73,7 @@ void test_encrypted_local_store_and_rbac() {
     {
         std::ifstream ifs(enc_path, std::ios::binary);
         std::string raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        assert(raw.rfind("SMES", 0) == 0);
+        assert(raw.rfind("SCES", 0) == 0);
         assert(raw.find("nurse_amy") == std::string::npos);
         assert(raw.find("amy@hospital.org") == std::string::npos);
     }

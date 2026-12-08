@@ -11,12 +11,12 @@ using namespace SurgicalCore::Simulation;
 void test_tensorrt_engine_integration() {
     std::cout << "[TEST] TensorRTInferenceEngine: End-to-End Multiscale Segmentation...\n";
 
-    // 1. Generate 64x64x64 phantom with BCC nodule
+    // 1. Generate 64x64x64 phantom with solid nodular lesion
     PhantomRecipe recipe;
     recipe.width_voxels = 64;
     recipe.height_voxels = 64;
     recipe.depth_voxels = 64;
-    recipe.tumor_type = TumorType::BCC_NODULAR;
+    recipe.tumor_type = TumorType::SOLID_NODULAR;
     recipe.tumor_center_um = {38.0f, 38.0f, 30.0f};
     recipe.tumor_radius_um = 18.0f;
     recipe.include_inflammation = true;

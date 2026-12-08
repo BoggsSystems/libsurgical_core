@@ -39,7 +39,8 @@ SafetyHUDState SafetyMonitorService::get_hud_state() const {
         s.is_laser_armed = true;
         s.alert_level = AlertLevel::GREEN_SAFE;
     } else if (state == SurgicalCore::Safety::SurgicalState::INTERLOCK_TRIPPED ||
-               state == SurgicalCore::Safety::SurgicalState::ESTOP_FAULT) {
+               state == SurgicalCore::Safety::SurgicalState::ESTOP_FAULT ||
+               state == SurgicalCore::Safety::SurgicalState::VETO_LOCKED_OUT) {
         s.alert_level = AlertLevel::RED_TRIPPED;
     } else {
         s.alert_level = AlertLevel::GREEN_SAFE;
@@ -78,6 +79,9 @@ bool SafetyMonitorService::reset_fault() {
     if (!state_machine_) return false;
     if (watchdog_) {
         watchdog_->reset_watchdog();
+    }
+    if (state_machine_->get_current_state() == SurgicalCore::Safety::SurgicalState::ESTOP_FAULT) {
+        return state_machine_->clear_estop();
     }
     return state_machine_->reset_interlock();
 }

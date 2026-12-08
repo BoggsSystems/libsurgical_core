@@ -52,14 +52,19 @@ bool IEC62304StateMachine::is_valid_transition(SurgicalState from, SurgicalState
 
     switch (from) {
         case SurgicalState::STANDBY:
-            return (to == SurgicalState::PLANNING);
+            return (to == SurgicalState::PLANNING) &&
+                   provisioned_.load(std::memory_order_acquire);
 
         case SurgicalState::PLANNING:
             // Must have plan authorized to go to ARMED_READY
             if (to == SurgicalState::ARMED_READY) {
                 return plan_authorized_.load(std::memory_order_relaxed);
             }
-            return (to == SurgicalState::STANDBY);
+            return (to == SurgicalState::STANDBY || to == SurgicalState::VETO_LOCKED_OUT);
+
+        case SurgicalState::VETO_LOCKED_OUT:
+            // Pre-ablation clinical veto: cannot arm or fire, can only return to PLANNING or STANDBY
+            return (to == SurgicalState::PLANNING || to == SurgicalState::STANDBY);
 
         case SurgicalState::ARMED_READY:
             // Must have foot pedal pressed to fire
@@ -377,20 +382,24 @@ void IEC62304StateMachine::sync_hardware_shutter(SurgicalState state) {
     if (!fpga_bus_) return;
 
     if (state == SurgicalState::ACTIVE_ABLATION) {
-        // Laser firing open
-        fpga_bus_->write_reg32(SurgicalCore::HAL::FPGARegisters::REG_SHUTTER_STATE, 
+        fpga_bus_->write_reg32(SurgicalCore::HAL::FPGARegisters::REG_AOM_RF_STATE,
+                               static_cast<uint32_t>(SurgicalCore::HAL::AomGateState::ACTIVE_PULSING));
+        fpga_bus_->write_reg32(SurgicalCore::HAL::FPGARegisters::REG_SHUTTER_STATE,
                                static_cast<uint32_t>(SurgicalCore::HAL::ShutterState::OPEN_FIRING));
     } else if (state == SurgicalState::ARMED_READY) {
-        // Armed shutter ready
-        fpga_bus_->write_reg32(SurgicalCore::HAL::FPGARegisters::REG_SHUTTER_STATE, 
+        fpga_bus_->write_reg32(SurgicalCore::HAL::FPGARegisters::REG_AOM_RF_STATE,
+                               static_cast<uint32_t>(SurgicalCore::HAL::AomGateState::ARMED_GATED));
+        fpga_bus_->write_reg32(SurgicalCore::HAL::FPGARegisters::REG_SHUTTER_STATE,
                                static_cast<uint32_t>(SurgicalCore::HAL::ShutterState::ARMED));
     } else if (state == SurgicalState::ESTOP_FAULT || state == SurgicalState::INTERLOCK_TRIPPED) {
-        // Shutter fault tripped
-        fpga_bus_->write_reg32(SurgicalCore::HAL::FPGARegisters::REG_SHUTTER_STATE, 
+        fpga_bus_->write_reg32(SurgicalCore::HAL::FPGARegisters::REG_AOM_RF_STATE,
+                               static_cast<uint32_t>(SurgicalCore::HAL::AomGateState::BLANKED_SAFE));
+        fpga_bus_->write_reg32(SurgicalCore::HAL::FPGARegisters::REG_SHUTTER_STATE,
                                static_cast<uint32_t>(SurgicalCore::HAL::ShutterState::FAULT_TRIPPED));
     } else {
-        // Safe dropped
-        fpga_bus_->write_reg32(SurgicalCore::HAL::FPGARegisters::REG_SHUTTER_STATE, 
+        fpga_bus_->write_reg32(SurgicalCore::HAL::FPGARegisters::REG_AOM_RF_STATE,
+                               static_cast<uint32_t>(SurgicalCore::HAL::AomGateState::BLANKED_SAFE));
+        fpga_bus_->write_reg32(SurgicalCore::HAL::FPGARegisters::REG_SHUTTER_STATE,
                                static_cast<uint32_t>(SurgicalCore::HAL::ShutterState::DROPPED_SAFE));
     }
 }

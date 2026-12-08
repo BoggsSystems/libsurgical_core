@@ -67,7 +67,7 @@ std::vector<PatientRecord> fetch_orthanc_worklist() {
         }
 
         std::string location = "Surgical Margin";
-        std::string diagnosis = "Suspected Basal Cell Carcinoma";
+        std::string diagnosis = "Suspected Target Pathology";
         uint32_t stages = 1;
 
         size_t desc_key = body.rfind("\"StudyDescription\" : \"", pid_key);
@@ -76,9 +76,11 @@ std::vector<PatientRecord> fetch_orthanc_worklist() {
             size_t desc_end = body.find("\"", desc_start);
             if (desc_end != std::string::npos) {
                 std::string desc = body.substr(desc_start, desc_end - desc_start);
-                size_t prefix_pos = desc.find("Surgical Case: ");
+                constexpr const char kCasePrefix[] = "Surgical Case: ";
+                constexpr size_t kCasePrefixLen = sizeof(kCasePrefix) - 1; // 15
+                size_t prefix_pos = desc.find(kCasePrefix);
                 if (prefix_pos != std::string::npos) {
-                    std::string rest = desc.substr(prefix_pos + 20);
+                    std::string rest = desc.substr(prefix_pos + kCasePrefixLen);
                     size_t pipe_pos = rest.find(" | ");
                     if (pipe_pos != std::string::npos) {
                         location = rest.substr(0, pipe_pos);
@@ -201,18 +203,34 @@ PatientWorklistService::PatientWorklistService() {
     PatientRecord p1;
     p1.patient_id = "MRN_839201";
     p1.full_name = "Jane Doe";
-    p1.anatomical_location = "Right Nasal Ala";
-    p1.presumptive_diagnosis = "Infiltrative Basal Cell Carcinoma";
+    p1.anatomical_location = "Target Site A (Primary Margin)";
+    p1.presumptive_diagnosis = "Focal High-Grade Neoplasm";
     p1.scheduled_stages = 2;
     patients_.push_back(p1);
 
     PatientRecord p2;
     p2.patient_id = "MRN_502114";
     p2.full_name = "Robert Smith";
-    p2.anatomical_location = "Left Temple / Forehead";
-    p2.presumptive_diagnosis = "Nodular Basal Cell Carcinoma";
+    p2.anatomical_location = "Target Site B (Anterior Resection Bed)";
+    p2.presumptive_diagnosis = "Infiltrative Solid-Tissue Neoplasm";
     p2.scheduled_stages = 1;
     patients_.push_back(p2);
+
+    PatientRecord p3;
+    p3.patient_id = "MRN_774920";
+    p3.full_name = "Eleanor Vance";
+    p3.anatomical_location = "Target Site C (Lateral Margin Zone)";
+    p3.presumptive_diagnosis = "High-Grade Intraepithelial Dysplasia";
+    p3.scheduled_stages = 2;
+    patients_.push_back(p3);
+
+    PatientRecord p4;
+    p4.patient_id = "MRN_194827";
+    p4.full_name = "William Davis";
+    p4.anatomical_location = "Target Site D (Deep Resection Cavity)";
+    p4.presumptive_diagnosis = "Microinvasive Neoplastic Lesion";
+    p4.scheduled_stages = 1;
+    patients_.push_back(p4);
 }
 
 std::vector<PatientRecord> PatientWorklistService::get_scheduled_worklist() {
@@ -295,7 +313,7 @@ bool PatientWorklistService::export_dicom_summary(
 CryptographicAuthService::CryptographicAuthService() {
     SurgeonCredentials s1;
     s1.surgeon_id = "DR_SURGEON_8492";
-    s1.display_name = "Dr. Sarah Lin, MD, FACMS";
+    s1.display_name = "Dr. Sarah Lin, MD, FACS";
     s1.role = "Attending Surgeon";
     s1.badge_token = "RFID_TAG_98721A";
     s1.is_authenticated = true;

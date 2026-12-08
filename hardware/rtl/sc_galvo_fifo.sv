@@ -34,8 +34,8 @@ module sc_galvo_fifo #(
     logic do_push;
     logic do_pop;
 
-    assign empty_o      = (count == 0);
-    assign full_o       = (count == DEPTH);
+    assign empty_o      = (count == '0);
+    assign full_o       = (depth_o == DEPTH);
     assign push_ready_o = !full_o;
     assign pop_valid_o  = !empty_o;
     assign pop_data_o   = mem[rd_ptr];

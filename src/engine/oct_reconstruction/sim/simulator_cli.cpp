@@ -17,7 +17,7 @@ void print_usage(const char* prog) {
               << "  --width <N>          Width in voxels (default: 512)\n"
               << "  --height <N>         Height in voxels (default: 512)\n"
               << "  --depth <N>          Depth in voxels (default: 256)\n"
-              << "  --tumor <type>       Tumor type: none, bcc_nodular, bcc_infiltrative, scc, mis (default: bcc_infiltrative)\n"
+              << "  --tumor <type>       Tumor type: none, nodular, infiltrative, invasive, superficial (default: infiltrative)\n"
               << "  --output <dir>       Output directory for binary files (default: ./sim_output)\n"
               << "  --b_scans <count>    Number of 2D B-scans to simulate (default: 4)\n"
               << "  --help               Display this help message\n";
@@ -25,7 +25,7 @@ void print_usage(const char* prog) {
 
 int main(int argc, char* argv[]) {
     PhantomRecipe recipe;
-    std::string tumor_str = "bcc_infiltrative";
+    std::string tumor_str = "infiltrative";
     std::string output_dir = "./sim_output";
     uint32_t b_scan_count = 4;
 
@@ -50,17 +50,17 @@ int main(int argc, char* argv[]) {
     }
 
     if (tumor_str == "none") recipe.tumor_type = TumorType::NONE;
-    else if (tumor_str == "bcc_nodular") recipe.tumor_type = TumorType::BCC_NODULAR;
-    else if (tumor_str == "bcc_infiltrative") recipe.tumor_type = TumorType::BCC_INFILTRATIVE;
-    else if (tumor_str == "scc") recipe.tumor_type = TumorType::SCC_INVASIVE;
-    else if (tumor_str == "mis") recipe.tumor_type = TumorType::MELANOMA_IN_SITU;
+    else if (tumor_str == "nodular") recipe.tumor_type = TumorType::SOLID_NODULAR;
+    else if (tumor_str == "infiltrative") recipe.tumor_type = TumorType::INFILTRATIVE_STRANDS;
+    else if (tumor_str == "invasive") recipe.tumor_type = TumorType::INVASIVE_NESTS;
+    else if (tumor_str == "superficial") recipe.tumor_type = TumorType::SUPERFICIAL_SPREAD;
     else {
         std::cerr << "Unknown tumor type: " << tumor_str << "\n";
         return 1;
     }
 
     std::cout << "========================================================\n"
-              << " Smart Mohs: Synthetic Optical Tissue Simulator (v0.1)\n"
+              << " SurgicalCore: Synthetic Optical Tissue Simulator (v0.1)\n"
               << "========================================================\n"
               << " Dimensions: " << recipe.width_voxels << " x " << recipe.height_voxels << " x " << recipe.depth_voxels
               << " (pitch: " << recipe.voxel_pitch_um.x << " um)\n"
@@ -72,7 +72,7 @@ int main(int argc, char* argv[]) {
     // 1. Generate 3D tissue volume
     auto t_start = std::chrono::high_resolution_clock::now();
     TissueComposer composer;
-    std::cout << "==> Procedurally synthesizing 3D skin anatomy and tumor morphology...\n";
+    std::cout << "==> Procedurally synthesizing 3D layered tissue anatomy and pathology morphology...\n";
     TissueVolume volume = composer.generate_phantom(recipe);
     auto t_phantom = std::chrono::high_resolution_clock::now();
     double phantom_ms = std::chrono::duration<double, std::milli>(t_phantom - t_start).count();
@@ -84,10 +84,10 @@ int main(int argc, char* argv[]) {
     const HistologyClass* labels = volume.classifications();
     for (size_t i = 0; i < volume.total_voxels(); ++i) {
         auto cls = labels[i];
-        if (cls == HistologyClass::BCC_NODULAR ||
-            cls == HistologyClass::BCC_INFILTRATIVE_SCLEROSING ||
-            cls == HistologyClass::SCC_INVASIVE ||
-            cls == HistologyClass::MELANOMA_IN_SITU) {
+        if (cls == HistologyClass::TARGET_NODULAR ||
+            cls == HistologyClass::INFILTRATIVE_PATHOLOGY ||
+            cls == HistologyClass::INVASIVE_NESTS ||
+            cls == HistologyClass::SUPERFICIAL_PATHOLOGY) {
             tumor_voxels++;
         }
     }

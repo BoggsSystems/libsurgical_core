@@ -19,6 +19,7 @@ struct StreamingOrchestratorConfig {
     uint32_t patch_depth{64};
     uint32_t patch_slices_y{64};
     uint32_t stride_y{32};
+    bool kerf_ribbon_mode{false};
     float gaussian_sigma{0.125f};
     float margin_alert_threshold_um{20.0f};
     std::chrono::milliseconds worker_poll_timeout{20};
@@ -52,6 +53,14 @@ public:
     // Force flush any pending slices up to highest_y
     void flush();
 
+    // Deterministic single-slab synchronous step (zero heap allocation, zero intermediate slab buffer)
+    bool process_next_slab_sync(
+        MarginMesh& out_mesh,
+        MarginClearanceReport& out_report,
+        double& out_infer_ms,
+        double& out_mesh_ms
+    );
+
     [[nodiscard]] bool is_running() const noexcept { return is_running_.load(); }
     [[nodiscard]] StreamingOrchestratorTelemetry get_telemetry() const;
 
@@ -67,9 +76,10 @@ private:
     std::atomic<bool> stop_requested_{false};
     std::thread worker_thread_;
 
-    // Working memory
-    std::vector<float> slab_buffer_;
+    // Pre-allocated working memory (zero malloc/free jitter inside <20 ms real-time loop)
     std::unique_ptr<Reconstruction::SVOVolume> patch_volume_;
+    VoxelProbabilityMap reusable_prob_map_;
+    MarginMesh reusable_mesh_;
     std::unique_ptr<SlidingWindowBlender> blender_;
     std::unique_ptr<MarchingCubesExtractor> marching_cubes_;
     std::unique_ptr<MarginClearanceCalculator> clearance_calc_;

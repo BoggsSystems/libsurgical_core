@@ -48,7 +48,6 @@ bool CPUInferenceEngine::segment_volume(
                 if (is_malignant(cls) && prob >= config_.probability_threshold) {
                     tumor_detected++;
                 } else if (cls == TissueClass::BENIGN_INFLAMMATION ||
-                           cls == TissueClass::ADNEXAL_OR_STROMAL_FEATURE ||
                            cls == TissueClass::ADNEXAL_OR_STROMAL_FEATURE) {
                     mimics_rejected++;
                 }

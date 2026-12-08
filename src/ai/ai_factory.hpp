@@ -12,7 +12,7 @@ public:
     );
 
     static std::unique_ptr<ISegmentationEngine> create_onnx_engine(
-        const std::string& model_path = "models/mohs_carcinoma_unet.onnx"
+        const std::string& model_path = "models/swinunetr_margin_v1.onnx"
     );
 };
 

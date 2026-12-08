@@ -58,7 +58,9 @@ void test_stereo_triangulation() {
     }
 
     PointCloud3D cloud;
-    assert(triangulator.reconstruct_point_cloud(left_img.data(), right_img.data(), 1920, 1080, cloud));
+    const bool cloud_ok = triangulator.reconstruct_point_cloud(left_img.data(), right_img.data(), 1920, 1080, cloud);
+    assert(cloud_ok);
+    (void)cloud_ok;
     assert(!cloud.vertices.empty());
     std::cout << "       -> Reconstructed " << cloud.vertices.size() << " surface vertices\n";
     std::cout << "       -> PASS\n";
@@ -182,7 +184,9 @@ void test_closed_loop_120hz_and_safety_interlock() {
         frame.pose_y_mm = 0.005f * std::cos(static_cast<float>(i) * 0.1f);
         frame.pose_z_mm = 0.002f;
 
-        assert(engine->update_tracking_frame(frame));
+        const bool track_ok = engine->update_tracking_frame(frame);
+        assert(track_ok);
+        (void)track_ok;
     }
 
     auto telem = engine->get_telemetry();
@@ -199,7 +203,9 @@ void test_closed_loop_120hz_and_safety_interlock() {
     mesh.vertices.push_back(v1);
 
     std::vector<Point3D> galvo_targets;
-    assert(engine->transform_margin_mesh(mesh, galvo_targets));
+    const bool mapped_ok = engine->transform_margin_mesh(mesh, galvo_targets);
+    assert(mapped_ok);
+    (void)mapped_ok;
     assert(galvo_targets.size() == 1);
     std::cout << "       -> Mapped Margin to Galvo Target: ["
               << galvo_targets[0].x << ", " << galvo_targets[0].y << ", " << galvo_targets[0].z << "] mm\n";
@@ -208,7 +214,9 @@ void test_closed_loop_120hz_and_safety_interlock() {
     frame.frame_index = 61;
     frame.timestamp_ns += 8333333ULL;
     frame.pose_x_mm += 0.150f; // 150 um jerk
-    assert(engine->update_tracking_frame(frame));
+    const bool trip_frame_ok = engine->update_tracking_frame(frame);
+    assert(trip_frame_ok);
+    (void)trip_frame_ok;
 
     // Interlock MUST trip
     assert(engine->is_motion_interlock_tripped());

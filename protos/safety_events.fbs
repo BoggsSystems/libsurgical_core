@@ -9,7 +9,8 @@ enum ShutterState : uint8 {
     DROPPED_SAFE = 0,
     ARMED = 1,
     OPEN_FIRING = 2,
-    FAULT_TRIPPED = 3
+    FAULT_TRIPPED = 3,
+    VETO_LOCKED_OUT = 4
 }
 
 enum SafetyInterlockSource : uint8 {
@@ -20,7 +21,8 @@ enum SafetyInterlockSource : uint8 {
     OPTICAL_FIBER_BREAK = 4,
     SMOKE_EVAC_FLOW_LOW = 5,
     FPGA_HEARTBEAT_TIMEOUT = 6,
-    GALVO_POSITION_ERROR = 7
+    GALVO_POSITION_ERROR = 7,
+    INDICATION_CUSTOM_INTERLOCK = 8
 }
 
 table MotionWatchdogHeartbeat {

@@ -12,7 +12,7 @@ using namespace SurgicalCore::Reconstruction;
 
 int main() {
     std::cout << "============================================================" << std::endl;
-    std::cout << "  SmartMohs Linux Kernel DMA Streaming & Reconstruction     " << std::endl;
+    std::cout << "  SurgicalCore Linux Kernel DMA Streaming & Reconstruction  " << std::endl;
     std::cout << "  Target: /dev/surgical_fpga0 (4MB Kernel Ring Buffer)    " << std::endl;
     std::cout << "============================================================" << std::endl;
 

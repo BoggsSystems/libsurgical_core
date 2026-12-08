@@ -10,11 +10,13 @@ StreamingInferenceOrchestrator::StreamingInferenceOrchestrator(
     const StreamingOrchestratorConfig& config)
     : buffer_(buffer), engine_(engine), broadcaster_(broadcaster), config_(config) {
 
-    size_t slab_elements = static_cast<size_t>(config_.patch_width) * config_.patch_depth * config_.patch_slices_y;
-    slab_buffer_.assign(slab_elements, 0.0f);
-
     patch_volume_ = std::make_unique<Reconstruction::SVOVolume>(
         config_.patch_width, config_.patch_slices_y, config_.patch_depth);
+    reusable_prob_map_.reset_dimensions(
+        config_.patch_width, config_.patch_slices_y, config_.patch_depth,
+        Vec3f{patch_volume_->pitch_um().x, patch_volume_->pitch_um().y, patch_volume_->pitch_um().z});
+    reusable_mesh_.vertices.reserve(4096);
+    reusable_mesh_.indices.reserve(12288);
 
     ModelConfig w_cfg{};
     w_cfg.window_size_x = config_.patch_width;
@@ -68,80 +70,76 @@ void StreamingInferenceOrchestrator::stop() {
     is_running_.store(false);
 }
 
+bool StreamingInferenceOrchestrator::process_next_slab_sync(
+    MarginMesh& out_mesh,
+    MarginClearanceReport& out_report,
+    double& out_infer_ms,
+    double& out_mesh_ms
+) {
+    const uint32_t step_stride = std::max(1u, config_.stride_y);
+    if (buffer_.highest_y() < current_y_ + config_.patch_slices_y - 1) {
+        return false;
+    }
+
+    // Extract contiguous 3D slab directly into patch_volume_ storage (zero intermediate buffer or slice loop)
+    if (!buffer_.extract_slab(current_y_, config_.patch_slices_y,
+                              patch_volume_->data(), patch_volume_->total_voxels())) {
+        return false;
+    }
+
+    const auto t_infer_start = std::chrono::steady_clock::now();
+    engine_.segment_volume(*patch_volume_, reusable_prob_map_);
+    const auto t_infer_end = std::chrono::steady_clock::now();
+
+    const auto t_mesh_start = std::chrono::steady_clock::now();
+    out_mesh.clear();
+    marching_cubes_->extract_mesh(reusable_prob_map_, out_mesh);
+
+    out_report = MarginClearanceReport{};
+    const float field_radius_um = (config_.patch_width / 2.0f) * patch_volume_->pitch_um().x;
+    const float deep_bed_margin_um = config_.patch_depth * patch_volume_->pitch_um().z;
+    clearance_calc_->calculate_clearance(out_mesh, field_radius_um, deep_bed_margin_um, out_report);
+    const auto t_mesh_end = std::chrono::steady_clock::now();
+
+    broadcaster_.broadcast_report(out_report);
+
+    out_infer_ms = std::chrono::duration<double, std::milli>(t_infer_end - t_infer_start).count();
+    out_mesh_ms = std::chrono::duration<double, std::milli>(t_mesh_end - t_mesh_start).count();
+
+    {
+        std::lock_guard<std::mutex> lock(telemetry_mutex_);
+        patches_processed_++;
+        margin_evaluations_++;
+        sum_inference_ms_ += out_infer_ms;
+        sum_mesh_ms_ += out_mesh_ms;
+    }
+
+    current_y_ += step_stride;
+    return true;
+}
+
 void StreamingInferenceOrchestrator::flush() {
-    // Process remaining available slices
-    while (buffer_.highest_y() >= current_y_ + config_.patch_slices_y - 1) {
-        if (!buffer_.extract_slab(current_y_, config_.patch_slices_y, slab_buffer_.data(), slab_buffer_.size())) {
-            break;
-        }
-
-        size_t slice_size = static_cast<size_t>(config_.patch_width) * config_.patch_depth;
-        for (uint32_t y = 0; y < config_.patch_slices_y; ++y) {
-            patch_volume_->insert_b_scan(y, slab_buffer_.data() + (y * slice_size), slice_size);
-        }
-
-        VoxelProbabilityMap prob_map{};
-        engine_.segment_volume(*patch_volume_, prob_map);
-
-        MarginMesh mesh{};
-        marching_cubes_->extract_mesh(prob_map, mesh);
-
-        MarginClearanceReport report{};
-        float field_radius_um = (config_.patch_width / 2.0f) * patch_volume_->pitch_um().x;
-        float deep_bed_margin_um = config_.patch_depth * patch_volume_->pitch_um().z;
-        clearance_calc_->calculate_clearance(mesh, field_radius_um, deep_bed_margin_um, report);
-        broadcaster_.broadcast_report(report);
-
-        current_y_ += config_.stride_y;
+    MarginClearanceReport report{};
+    double infer_ms = 0.0;
+    double mesh_ms = 0.0;
+    while (process_next_slab_sync(reusable_mesh_, report, infer_ms, mesh_ms)) {
     }
 }
 
 void StreamingInferenceOrchestrator::worker_loop() {
+    MarginClearanceReport report{};
+    double infer_ms = 0.0;
+    double mesh_ms = 0.0;
+
     while (!stop_requested_.load()) {
-        // Check if a complete slab has been accumulated
         bool ready = buffer_.wait_for_slab(current_y_, config_.patch_slices_y, config_.worker_poll_timeout);
 
         if (stop_requested_.load() && !ready) {
             break;
         }
 
-        if (buffer_.highest_y() >= current_y_ + config_.patch_slices_y - 1) {
-            if (buffer_.extract_slab(current_y_, config_.patch_slices_y, slab_buffer_.data(), slab_buffer_.size())) {
-                size_t slice_size = static_cast<size_t>(config_.patch_width) * config_.patch_depth;
-                for (uint32_t y = 0; y < config_.patch_slices_y; ++y) {
-                    patch_volume_->insert_b_scan(y, slab_buffer_.data() + (y * slice_size), slice_size);
-                }
-
-                auto t_infer_start = std::chrono::steady_clock::now();
-                VoxelProbabilityMap prob_map{};
-                engine_.segment_volume(*patch_volume_, prob_map);
-                auto t_infer_end = std::chrono::steady_clock::now();
-
-                auto t_mesh_start = std::chrono::steady_clock::now();
-                MarginMesh mesh{};
-                marching_cubes_->extract_mesh(prob_map, mesh);
-
-                MarginClearanceReport report{};
-                float field_radius_um = (config_.patch_width / 2.0f) * patch_volume_->pitch_um().x;
-                float deep_bed_margin_um = config_.patch_depth * patch_volume_->pitch_um().z;
-                clearance_calc_->calculate_clearance(mesh, field_radius_um, deep_bed_margin_um, report);
-                auto t_mesh_end = std::chrono::steady_clock::now();
-
-                broadcaster_.broadcast_report(report);
-
-                double infer_ms = std::chrono::duration<double, std::milli>(t_infer_end - t_infer_start).count();
-                double mesh_ms = std::chrono::duration<double, std::milli>(t_mesh_end - t_mesh_start).count();
-
-                {
-                    std::lock_guard<std::mutex> lock(telemetry_mutex_);
-                    patches_processed_++;
-                    margin_evaluations_++;
-                    sum_inference_ms_ += infer_ms;
-                    sum_mesh_ms_ += mesh_ms;
-                }
-
-                current_y_ += config_.stride_y;
-            }
+        while (process_next_slab_sync(reusable_mesh_, report, infer_ms, mesh_ms)) {
+            if (stop_requested_.load()) break;
         }
     }
 }

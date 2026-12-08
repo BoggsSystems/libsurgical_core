@@ -38,6 +38,8 @@ public:
     void set_brake_locked_ok(bool locked_ok);
     void set_fiber_ok(bool intact);
     void set_foot_pedal(bool pressed);
+    void set_ecg_rwave_window_ok(bool ok) override;
+    [[nodiscard]] bool get_ecg_rwave_window_ok() const override;
 
     [[nodiscard]] bool is_laser_gate_active() const noexcept;
     [[nodiscard]] bool is_shutter_24v_enabled() const noexcept;

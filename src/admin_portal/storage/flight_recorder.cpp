@@ -19,7 +19,7 @@ struct FlightRecorderFileHeader {
     uint32_t reserved;
 };
 
-constexpr char kMagic[4] = {'S', 'M', 'F', 'R'};
+constexpr char kMagic[4] = {'S', 'C', 'F', 'R'};
 constexpr uint32_t kFormatVersion = 1;
 
 bool write_all(int fd, const void* data, size_t bytes) {
@@ -61,7 +61,7 @@ FlightRecorder::FlightRecorder(size_t ring_capacity, std::filesystem::path outpu
             output_path_ = env_path;
         } else {
             output_path_ = std::filesystem::temp_directory_path() /
-                           ("smart_mohs_flight_recorder_" + std::to_string(getpid()) + ".bin");
+                           ("surgical_core_flight_recorder_" + std::to_string(getpid()) + ".bin");
         }
     }
 }

@@ -8,7 +8,7 @@ using namespace SurgicalCore::HAL;
 
 int main() {
     std::cout << "============================================================" << std::endl;
-    std::cout << "  SmartMohs Linux Kernel Character Device Driver Test Suite " << std::endl;
+    std::cout << "  SurgicalCore Linux Kernel Character Device Driver Test Suite " << std::endl;
     std::cout << "  Target: /dev/surgical_fpga0 (Kernel 6.8 ARM64)          " << std::endl;
     std::cout << "============================================================" << std::endl;
 
@@ -23,7 +23,7 @@ int main() {
     uint32_t magic = bus.read_reg32(SURGICAL_REG_MAGIC_ID);
     std::cout << "[INFO] FPGA BAR0 Magic ID: 0x" << std::hex << magic << std::dec << std::endl;
     assert(magic == SURGICAL_FPGA_MAGIC_VAL);
-    std::cout << "[PASS] Magic ID verified ('SMOH' = 0x53434F52)" << std::endl;
+    std::cout << "[PASS] Magic ID verified ('SCOR' = 0x53434F52)" << std::endl;
 
     uint32_t fw_ver = bus.read_reg32(SURGICAL_REG_FIRMWARE_VERSION);
     std::cout << "[INFO] Firmware Version: 0x" << std::hex << fw_ver << std::dec << std::endl;

@@ -19,53 +19,75 @@ ApplicationWindow {
         currentIndex: {
             var cur = (typeof workflowVM !== "undefined") ? workflowVM.currentScreen : "BOOT";
             switch (cur) {
-                case "BOOT": return 0;
-                case "LOGIN": return 1;
-                case "WORKLIST": return 2;
-                case "PREFLIGHT": return 3;
-                case "COCKPIT": return 4;
-                case "ABLATION": return 5;
-                case "SUMMARY": return 6;
-                default: return 0;
+                case "UNPROVISIONED": return 0;
+                case "INIT_COMPLETE": return 1;
+                case "BOOT": return 2;
+                case "FIRST_RUN": return 3;
+                case "LOGIN": return 4;
+                case "WORKLIST": return 5;
+                case "PREFLIGHT": return 6;
+                case "COCKPIT": return 7;
+                case "ABLATION": return 8;
+                case "SUMMARY": return 9;
+                default: return 2;
             }
         }
 
-        // Screen 0: Hardware Boot & POST
-        BootScreen {
+        // Screen 0: Factory Unprovisioned Biomed Link Mode
+        ProvisioningLinkScreen {
             workflowViewModel: (typeof workflowVM !== "undefined") ? workflowVM : null
+            safetyViewModel: (typeof safetyVM !== "undefined") ? safetyVM : null
         }
 
-        // Screen 1: Surgeon Authentication & RFID Login
+        // Screen 1: Initialization & ECDSA Provisioning Complete Handoff
+        InitCompleteScreen {
+            workflowViewModel: (typeof workflowVM !== "undefined") ? workflowVM : null
+            safetyViewModel: (typeof safetyVM !== "undefined") ? safetyVM : null
+        }
+
+        // Screen 2: Hardware Cold Boot & POST
+        BootScreen {
+            workflowViewModel: (typeof workflowVM !== "undefined") ? workflowVM : null
+            safetyViewModel: (typeof safetyVM !== "undefined") ? safetyVM : null
+        }
+
+        // Screen 3: First-Time Clinical Commissioning Wizard
+        FirstRunWizardScreen {
+            workflowViewModel: (typeof workflowVM !== "undefined") ? workflowVM : null
+            safetyViewModel: (typeof safetyVM !== "undefined") ? safetyVM : null
+        }
+
+        // Screen 4: Surgeon Authentication & RFID Login
         LoginScreen {
             workflowViewModel: (typeof workflowVM !== "undefined") ? workflowVM : null
         }
 
-        // Screen 2: Patient Worklist & DICOM Case Loader
+        // Screen 5: Patient Worklist & DICOM Case Loader
         WorklistScreen {
             workflowViewModel: (typeof workflowVM !== "undefined") ? workflowVM : null
         }
 
-        // Screen 3: Surgical Pre-Flight & Time-Out Protocol
+        // Screen 6: Surgical Pre-Flight & Time-Out Protocol
         PreflightScreen {
             workflowViewModel: (typeof workflowVM !== "undefined") ? workflowVM : null
             safetyViewModel: (typeof safetyVM !== "undefined") ? safetyVM : null
         }
 
-        // Screen 4: 4K Surgical Cockpit HUD
+        // Screen 7: 4K Surgical Cockpit HUD
         CockpitView {
             workflowViewModel: (typeof workflowVM !== "undefined") ? workflowVM : null
             safetyViewModel: (typeof safetyVM !== "undefined") ? safetyVM : null
             aiMarginViewModel: (typeof aiMarginVM !== "undefined") ? aiMarginVM : null
         }
 
-        // Screen 5: 20 kHz Laser Ablation & Interlock Execution
+        // Screen 8: 20 kHz Laser Ablation & Interlock Execution
         AblationScreen {
             workflowViewModel: (typeof workflowVM !== "undefined") ? workflowVM : null
             safetyViewModel: (typeof safetyVM !== "undefined") ? safetyVM : null
             aiMarginViewModel: (typeof aiMarginVM !== "undefined") ? aiMarginVM : null
         }
 
-        // Screen 6: Margin Clearance Summary & Cryptographic Sign-Off
+        // Screen 9: Margin Clearance Summary & Cryptographic Sign-Off
         SummaryScreen {
             workflowViewModel: (typeof workflowVM !== "undefined") ? workflowVM : null
         }

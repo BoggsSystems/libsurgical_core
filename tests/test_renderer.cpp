@@ -27,12 +27,12 @@ using SurgicalCore::Simulation::TissueVolume;
 void test_svo_volume_raymarching() {
     std::cout << "[TEST] Vulkan 3D SVO Volume Raymarcher (DDA & Alpha Compositing)...\n";
 
-    // 1. Generate synthetic skin volume from Phase 2
+    // 1. Generate synthetic layered tissue volume from Phase 2
     PhantomRecipe recipe;
     recipe.width_voxels = 64;
     recipe.height_voxels = 64;
     recipe.depth_voxels = 48;
-    recipe.tumor_type = TumorType::BCC_NODULAR;
+    recipe.tumor_type = TumorType::SOLID_NODULAR;
     recipe.tumor_center_um = {38.0f, 38.0f, 25.0f};
     recipe.tumor_radius_um = 15.0f;
 
@@ -97,7 +97,7 @@ void test_interactive_depth_slicing() {
     std::cout << "[TEST] Interactive Oblique Depth Slicing (0-2000 um)...\n";
 
     SVOVolume svo(64, 64, 64, {1.2f, 1.2f, 1.2f});
-    // Create stratified layer: Z=0-20 is 30 dB (Epidermis), Z=21-64 is 65 dB (Deep Dermis)
+    // Create stratified layer: Z=0-20 is 30 dB (Surface Epithelium), Z=21-64 is 65 dB (Deep Stroma)
     for (uint32_t y = 0; y < 64; ++y) {
         for (uint32_t x = 0; x < 64; ++x) {
             for (uint32_t z = 0; z < 64; ++z) {
@@ -131,7 +131,7 @@ void test_interactive_depth_slicing() {
     assert(renderer->render_frame(fb_sup));
     ColorRGBA8 col_sup = fb_sup.get_pixel(80, 60);
 
-    // 2. En-face cross-section slice at deep dermis (Z = 45 um -> Z voxel 37)
+    // 2. En-face cross-section slice at deep stroma (Z = 45 um -> Z voxel 37)
     SlicePlane slice_deep;
     slice_deep.normal = Vec3f{0.0f, 0.0f, 1.0f};
     slice_deep.distance_um = 45.0f;

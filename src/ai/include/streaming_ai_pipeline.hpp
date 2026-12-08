@@ -18,6 +18,8 @@ struct StreamingPipelineConfig {
     uint32_t patch_depth{64};
     uint32_t patch_slices_y{64};
     uint32_t stride_y{32};
+    bool kerf_ribbon_mode{false};       // Point-scanned OCT micro-stride mode (< 20 ms photon wait)
+    uint32_t kerf_ribbon_stride_y{4};   // 4-slice kerf ribbon stride (2.56 ms @ 200 kHz VCSEL, 0.32 ms @ 1.6 MHz)
     float amber_alert_threshold_um{20.0f};
 };
 
@@ -53,10 +55,19 @@ public:
     // Flush any pending slabs
     void flush();
 
+    // Deterministic single-slab synchronous step for hard real-time (< 20 ms) closed-loop controllers
+    bool process_next_slab_sync(
+        MarginMesh& out_mesh,
+        MarginClearanceReport& out_report,
+        double& out_infer_ms,
+        double& out_mesh_ms
+    );
+
     // Reset buffer and telemetry
     void reset();
 
     [[nodiscard]] bool is_active() const noexcept;
+    [[nodiscard]] bool is_neural_weights_loaded() const noexcept;
     [[nodiscard]] StreamingPipelineTelemetry get_telemetry() const;
     [[nodiscard]] const StreamingPipelineConfig& config() const noexcept { return config_; }
 

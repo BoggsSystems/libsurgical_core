@@ -1,0 +1,173 @@
+#pragma once
+
+#include "actuator_driver_interface.hpp"
+#include "blackbox_524b_recorder.hpp"
+#include "fpga_bus_interface.hpp"
+#include "multimodal_actuator_drivers.hpp"
+#include "multimodal_sensor_twins.hpp"
+#include "onnx_container_guard.hpp"
+#include "sensor_driver_interface.hpp"
+#include "sensor_multiplexer_ring.hpp"
+#include "virtual_fpga_bus.hpp"
+
+#include <array>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace SurgicalCore::Benchmark {
+
+struct ProfileSensorSlotConfig {
+    uint8_t              slot_id{0};
+    std::string          driver_id;
+    uint32_t             rate_hz{30};
+    std::array<uint32_t, 4> dims{0, 0, 0, 0};
+    std::array<float, 3> voxel_um{39.0f, 39.0f, 15.0f};
+    float                min_confidence{0.80f};
+    float                max_force_n{0.0f};
+};
+
+struct ProfileAiContainerConfig {
+    std::string onnx_uri;
+    std::string onnx_sha256;
+    bool        is_synthetic_benchmark_only{true};
+    std::string customer_liability_signoff_id;
+};
+
+struct ProfileActuatorPhyConfig {
+    uint8_t     phy_id{0};
+    std::string driver_id;
+    uint32_t    pacer_hz{20000};
+    uint16_t    max_ch_c_counts{32000};
+};
+
+struct ProfileFpgaSafetyConfig {
+    uint32_t max_motion_um{80};
+    uint32_t min_sdf_floor_um{75};
+    uint32_t watchdog_timeout_ms{10};
+    bool     require_foot_pedal{true};
+    bool     require_ecg_rwave_sync{false};
+};
+
+struct WorkstationProfileConfig {
+    std::string                           profile_id;
+    std::string                           indication_id;
+    std::string                           display_name;
+    std::string                           badge;
+    std::string                           schema_version{"2.0.0"};
+    std::string                           specialty;
+    std::vector<ProfileSensorSlotConfig>  sensor_slots;
+    ProfileAiContainerConfig              ai_container;
+    std::vector<ProfileActuatorPhyConfig> actuator_phys;
+    ProfileFpgaSafetyConfig               fpga_bar0_safety;
+    std::vector<std::string>              preflight_checks;
+    bool                                  loaded_from_disk{false};
+    std::string                           source_path;
+};
+
+struct ArmingValidationReport {
+    bool        virtual_hil_armed{false};
+    std::string virtual_hil_reason;
+    bool        physical_silicon_vetoed{false};
+    std::string physical_silicon_reason;
+    std::string resolved_onnx_path;
+    std::string computed_sha256_hex;
+    std::string technician_pubkey_pem;
+    std::string technician_ecdsa_sig_hex;
+};
+
+struct SteadyStateBenchmarkMetrics {
+    bool     passed{false};
+    uint32_t frames_executed{0};
+    uint32_t active_sensor_slots{0};
+    uint8_t  primary_phy_id{0};
+    uint32_t pacer_hz{0};
+    bool     real_onnx_weights_executed{false};
+    double   mean_loop_latency_ms{0.0};
+    double   p99_loop_latency_ms{0.0};
+    double   min_loop_latency_ms{0.0};
+    double   max_loop_latency_ms{0.0};
+    double   mean_onnx_inference_ms{0.0};
+    int32_t  steady_state_min_sdf_um{0};
+    uint32_t phy_frames_dispatched{0};
+    uint64_t blackbox_frames_recorded{0};
+};
+
+enum class HazardScenario : uint8_t {
+    SUPRATHRESHOLD_MOTION_OR_FORCE  = 0,
+    ANATOMICAL_SDF_FLOOR_BREACH     = 1,
+    SENSOR_CONFIDENCE_DROPOUT       = 2,
+    BAR0_FRAME_PARITY_CORRUPTION    = 3,
+    MODALITY_SPECIFIC_HARDWARE_GATE = 4
+};
+
+struct HazardVerificationResult {
+    bool                passed{false};
+    std::string         profile_id;
+    HazardScenario      scenario{HazardScenario::SUPRATHRESHOLD_MOTION_OR_FORCE};
+    std::string         scenario_name;
+    std::string         iso14971_hazard_id;
+    HAL::InterlockCause expected_cause{HAL::InterlockCause::NONE};
+    HAL::InterlockCause latched_cause{HAL::InterlockCause::NONE};
+    uint32_t            fault_clk_delta{0};
+    uint32_t            post_trip_pulses{0};
+    std::string         ledger_entry_sha256;
+    std::string         ledger_ecdsa_sig_hex;
+    bool                ledger_integrity_verified{false};
+    bool                ecdsa_sig_verified{false};
+    bool                vv_certificate_verified{false};
+};
+
+/**
+ * @brief End-to-End Multi-Modal Procedure Profile Runner & 20-Scenario Hazard Matrix Verifier.
+ *
+ * Consumes a `WorkstationProfilePacket v2.0` JSON profile (from disk or standalone embedded fallback),
+ * validates cryptographic ONNX Bright-Line arming (`OnnxContainerGuard`), wires multi-slot sensor
+ * twins into `SensorMultiplexerRing`, executes real 3D ONNX inference (`micro_unet3d_64.onnx`) +
+ * 3D `d_SDF` margin clearance, drives 64-bit even-parity `PackedActuatorFrame` words into `BAR0`,
+ * records 64-byte Zero-PHI `BlackBox524BFrame` telemetry, and verifies 5 deterministic ISO 14971
+ * hardware hazard cutoffs per modality (`<= 2` FPGA clocks, `0` post-trip pulses, ECDSA signed ledger).
+ */
+class ProcedureProfileRunner {
+public:
+    ProcedureProfileRunner();
+    ~ProcedureProfileRunner();
+
+    ProcedureProfileRunner(const ProcedureProfileRunner&) = delete;
+    ProcedureProfileRunner& operator=(const ProcedureProfileRunner&) = delete;
+
+    [[nodiscard]] static std::vector<std::string> canonical_profile_ids();
+    [[nodiscard]] static std::string embedded_canonical_profile_json(const std::string& profile_id);
+    [[nodiscard]] static const char* hazard_scenario_label(HazardScenario scenario) noexcept;
+    [[nodiscard]] static const char* interlock_cause_label(HAL::InterlockCause cause) noexcept;
+
+    bool load_profile_json(const std::string& json_str, std::string& out_error);
+    bool load_profile_file(const std::string& file_path, std::string& out_error);
+    bool load_canonical_profile(const std::string& profile_id, std::string& out_error);
+
+    bool configure_and_arm(std::string& out_error);
+
+    [[nodiscard]] SteadyStateBenchmarkMetrics run_steady_state_benchmark(uint32_t frame_count = 25);
+    [[nodiscard]] HazardVerificationResult run_hazard_scenario(HazardScenario scenario);
+
+    [[nodiscard]] const WorkstationProfileConfig& profile() const noexcept { return profile_; }
+    [[nodiscard]] const ArmingValidationReport& arming_report() const noexcept { return arming_report_; }
+    [[nodiscard]] const Safety::BlackBox524BRecorder& blackbox_recorder() const noexcept;
+    [[nodiscard]] std::string export_vv_certificate_json() const;
+
+private:
+    WorkstationProfileConfig profile_{};
+    ArmingValidationReport   arming_report_{};
+    bool                     profile_loaded_{false};
+    bool                     is_armed_{false};
+
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+
+    bool rearm_bar0_nominal();
+    bool execute_single_closed_loop_tick(double& out_loop_ms, double& out_onnx_ms, int32_t& out_min_sdf_um);
+    [[nodiscard]] HAL::ActuatorSetpoint build_nominal_setpoint(uint32_t tick_idx, bool gate_open) const noexcept;
+};
+
+} // namespace SurgicalCore::Benchmark

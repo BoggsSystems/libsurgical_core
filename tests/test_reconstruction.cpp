@@ -124,12 +124,12 @@ void test_envelope_detection() {
 void test_end_to_end_bscan_reconstruction() {
     std::cout << "[TEST] End-to-End B-Scan Reconstruction Latency & Quality...\n";
 
-    // 1. Generate a synthetic skin phantom from Phase 2
+    // 1. Generate a synthetic layered tissue phantom from Phase 2
     PhantomRecipe recipe;
     recipe.width_voxels = 256;
     recipe.height_voxels = 64;
     recipe.depth_voxels = 256;
-    recipe.tumor_type = TumorType::BCC_NODULAR;
+    recipe.tumor_type = TumorType::SOLID_NODULAR;
 
     TissueComposer composer;
     TissueVolume vol = composer.generate_phantom(recipe);

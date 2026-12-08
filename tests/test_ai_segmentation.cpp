@@ -15,15 +15,15 @@ using namespace SurgicalCore::AI;
 using namespace SurgicalCore::Reconstruction;
 using namespace SurgicalCore::Simulation;
 
-void test_cellular_discriminator_and_infiltrative_bcc() {
-    std::cout << "[TEST] 3D Swin UNETR & Infiltrative BCC Cord Detection...\n";
+void test_cellular_discriminator_and_infiltrative_pathology() {
+    std::cout << "[TEST] 3D Swin UNETR & Infiltrative Strand Detection...\n";
 
-    // 1. Generate an infiltrative BCC phantom from Phase 2
+    // 1. Generate an infiltrative pathology phantom from Phase 2
     PhantomRecipe recipe;
     recipe.width_voxels = 64;
     recipe.height_voxels = 64;
     recipe.depth_voxels = 64;
-    recipe.tumor_type = TumorType::BCC_INFILTRATIVE;
+    recipe.tumor_type = TumorType::INFILTRATIVE_STRANDS;
     recipe.tumor_center_um = {38.0f, 38.0f, 35.0f};
     recipe.tumor_radius_um = 20.0f;
     recipe.include_inflammation = true;
@@ -168,7 +168,7 @@ int main() {
               << " Running SurgicalCore Phase 5 AI Segmentation Unit Tests\n"
               << "========================================================\n";
 
-    test_cellular_discriminator_and_infiltrative_bcc();
+    test_cellular_discriminator_and_infiltrative_pathology();
     test_inflammation_mimic_suppression();
     test_margin_mesh_extraction();
     test_3d_depth_profiler_and_sectors();

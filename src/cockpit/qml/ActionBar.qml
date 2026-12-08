@@ -214,6 +214,40 @@ Rectangle {
             }
         }
 
+        // Coaxial 635 nm Guided Punch-Biopsy Aiming Reticle Toggle
+        Button {
+            id: reticleBtn
+            Layout.preferredHeight: 50
+            Layout.preferredWidth: 165
+            contentItem: RowLayout {
+                spacing: 6
+                anchors.centerIn: parent
+                Rectangle {
+                    width: 10; height: 10; radius: 5
+                    color: (root.safetyViewModel && root.safetyViewModel.aimingReticleActive) ? "#ef4444" : "#64748b"
+                }
+                Text {
+                    text: (root.safetyViewModel && root.safetyViewModel.aimingReticleActive)
+                          ? "635nm Reticle ON"
+                          : "635nm Biopsy Aim"
+                    color: (root.safetyViewModel && root.safetyViewModel.aimingReticleActive) ? "#fca5a5" : "#cbd5e1"
+                    font.bold: true
+                    font.pixelSize: 12
+                }
+            }
+            background: Rectangle {
+                color: (root.safetyViewModel && root.safetyViewModel.aimingReticleActive) ? "#450a0a" : "#1e293b"
+                border.color: (root.safetyViewModel && root.safetyViewModel.aimingReticleActive) ? "#ef4444" : "#475569"
+                border.width: 1
+                radius: 6
+            }
+            onClicked: {
+                if (root.safetyViewModel) {
+                    root.safetyViewModel.toggleAimingReticle();
+                }
+            }
+        }
+
         Item {
             Layout.fillWidth: true
         }
@@ -223,7 +257,11 @@ Rectangle {
             id: resetBtn
             Layout.preferredHeight: 50
             Layout.preferredWidth: 130
-            visible: root.safetyViewModel ? (root.safetyViewModel.stateText === "FAULT" || root.safetyViewModel.stateText === "ESTOP_TRIGGERED") : false
+            visible: root.safetyViewModel
+                     ? (root.safetyViewModel.isMotionTripped ||
+                        root.safetyViewModel.stateText === "INTERLOCK_TRIPPED" ||
+                        root.safetyViewModel.stateText === "ESTOP_FAULT")
+                     : false
             contentItem: Text {
                 text: "Reset Fault"
                 color: "#f8fafc"

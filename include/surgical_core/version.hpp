@@ -1,10 +1,15 @@
 #pragma once
 
+#define SURGICAL_CORE_VERSION_MAJOR 1
+#define SURGICAL_CORE_VERSION_MINOR 0
+#define SURGICAL_CORE_VERSION_PATCH 0
+#define SURGICAL_CORE_VERSION "1.0.0"
+
 namespace SurgicalCore {
 
-inline constexpr int kVersionMajor = 0;
-inline constexpr int kVersionMinor = 1;
-inline constexpr int kVersionPatch = 0;
-inline constexpr const char* kVersionString = "0.1.0";
+inline constexpr int kVersionMajor = SURGICAL_CORE_VERSION_MAJOR;
+inline constexpr int kVersionMinor = SURGICAL_CORE_VERSION_MINOR;
+inline constexpr int kVersionPatch = SURGICAL_CORE_VERSION_PATCH;
+inline constexpr const char* kVersionString = SURGICAL_CORE_VERSION;
 
 } // namespace SurgicalCore

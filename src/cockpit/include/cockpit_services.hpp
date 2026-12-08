@@ -75,7 +75,7 @@ public:
     virtual bool reset_fault() = 0;
 };
 
-// 4. Clinical Mohs Surgical Workflow Service
+// 4. Clinical Surgical Workflow Service
 class ISurgicalWorkflowService {
 public:
     virtual ~ISurgicalWorkflowService() = default;
@@ -88,7 +88,7 @@ public:
     virtual bool run_preflight_checks() = 0;
     [[nodiscard]] virtual bool is_preflight_passed() const noexcept = 0;
 
-    // Mohs Stage progression
+    // Resection stage progression
     virtual uint32_t get_current_stage_index() const noexcept = 0;
     virtual StageClearanceMetrics get_stage_metrics() const = 0;
 

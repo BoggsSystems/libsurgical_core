@@ -148,7 +148,7 @@ HTTPResponse AdminPortalServer::handle_studio_generate_phantom(const HTTPRequest
     recipe.width_voxels = 64;
     recipe.height_voxels = 64;
     recipe.depth_voxels = 32;
-    recipe.tumor_type = Simulation::TumorType::BCC_NODULAR;
+    recipe.tumor_type = Simulation::TumorType::SOLID_NODULAR;
     recipe.tumor_center_um = {38.0f, 38.0f, 20.0f};
     recipe.tumor_radius_um = 12.0f;
     recipe.include_inflammation = true;
@@ -164,7 +164,7 @@ HTTPResponse AdminPortalServer::handle_studio_generate_phantom(const HTTPRequest
         for (uint32_t y = 0; y < 64; ++y) {
             for (uint32_t x = 0; x < 64; ++x) {
                 const auto s = sim_vol.get_sample(x, y, z);
-                const bool is_tumor = (s.classification == Simulation::HistologyClass::BCC_NODULAR);
+                const bool is_tumor = (s.classification == Simulation::HistologyClass::TARGET_NODULAR);
                 float p = is_tumor ? 0.92f : 0.05f;
                 if (is_tumor) {
                     tumor_voxel_count++;

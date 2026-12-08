@@ -156,14 +156,14 @@ void test_cold_femtosecond_photodisruption_physics() {
 }
 
 void test_closed_loop_sense_classify_act_verify() {
-    std::cout << "[TEST] Closed-Loop Sense -> Classify -> Act -> Verify Mohs Cycle...\n";
+    std::cout << "[TEST] Closed-Loop Sense -> Classify -> Act -> Verify Resection Cycle...\n";
 
     // 1. Generate Synthetic Tumor Phantom
     PhantomRecipe recipe;
     recipe.width_voxels = 64;
     recipe.height_voxels = 64;
     recipe.depth_voxels = 48;
-    recipe.tumor_type = TumorType::BCC_NODULAR;
+    recipe.tumor_type = TumorType::SOLID_NODULAR;
     recipe.tumor_center_um = {38.0f, 38.0f, 25.0f};
     recipe.tumor_radius_um = 12.0f;
 
@@ -183,7 +183,7 @@ void test_closed_loop_sense_classify_act_verify() {
 
     auto controller = AblationFactory::create_closed_loop_controller();
 
-    // Execute Autonomous Closed-Loop Mohs Surgical Stage
+    // Execute Autonomous Closed-Loop Surgical Resection Stage
     ClosedLoopVerification stage_report = controller->execute_resection_stage(svo, 1);
 
     std::cout << "       -> Initial Tumor Voxels Detected: " << stage_report.initial_tumor_voxels << "\n";

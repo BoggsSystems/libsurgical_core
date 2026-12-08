@@ -13,6 +13,7 @@ add_library(surgical_safety STATIC
     core/motion_watchdog.cpp
     core/iec62304_state_machine.cpp
     core/fault_injection_harness.cpp
+    core/blackbox_524b_recorder.cpp
 )
 
 target_include_directories(surgical_safety PUBLIC

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 /*
- * SmartMohs Medical Robotics - Linux Kernel FPGA Character Device Driver
+ * SurgicalCore Medical Robotics - Linux Kernel FPGA Character Device Driver
  * Target: AMD Zynq UltraScale+ PCIe / AXI Bus Emulation
  * Provides mmap() BAR0 window, 4MB DMA circular ring buffer, atomic ioctl()
  * safety controls, and poll() MSI-X interrupts.
@@ -25,11 +25,11 @@
 #include "surgical_fpga_uapi.h"
 
 MODULE_LICENSE("Dual MIT/GPL");
-MODULE_AUTHOR("SmartMohs Medical Systems");
-MODULE_DESCRIPTION("SmartMohs FPGA PCIe BAR0 & DMA Driver with mmap and ioctl interlocks");
+MODULE_AUTHOR("Boggs Systems");
+MODULE_DESCRIPTION("SurgicalCore FPGA PCIe BAR0 & DMA Driver with mmap and ioctl interlocks");
 MODULE_VERSION("1.1.0");
 
-struct smart_surgical_dev {
+struct surgical_fpga_dev {
     dev_t devt;
     struct cdev cdev;
     struct class *class;
@@ -78,9 +78,9 @@ struct smart_surgical_dev {
     uint32_t vaporized_voxels;
 };
 
-static struct smart_surgical_dev g_dev;
+static struct surgical_fpga_dev g_dev;
 
-static inline void sync_bar0_status(struct smart_surgical_dev *dev) {
+static inline void sync_bar0_status(struct surgical_fpga_dev *dev) {
     uint32_t *regs = (uint32_t *)dev->bar0_virt;
     regs[SURGICAL_REG_SHUTTER_STATE / 4] = dev->shutter_state;
     regs[SURGICAL_REG_INTERLOCK_CAUSE / 4] = dev->interlock_cause;
@@ -94,7 +94,7 @@ static inline void sync_bar0_status(struct smart_surgical_dev *dev) {
 }
 
 static enum hrtimer_restart surgical_dma_timer_cb(struct hrtimer *timer) {
-    struct smart_surgical_dev *dev = container_of(timer, struct smart_surgical_dev, dma_timer);
+    struct surgical_fpga_dev *dev = container_of(timer, struct surgical_fpga_dev, dma_timer);
     unsigned long flags;
     uint16_t *slot_buf;
     uint32_t slot;
@@ -150,7 +150,7 @@ static int surgical_fpga_open(struct inode *inode, struct file *filp) {
 }
 
 static int surgical_fpga_release(struct inode *inode, struct file *filp) {
-    struct smart_surgical_dev *dev = filp->private_data;
+    struct surgical_fpga_dev *dev = filp->private_data;
     unsigned long flags;
 
     spin_lock_irqsave(&dev->lock, flags);
@@ -165,7 +165,7 @@ static int surgical_fpga_release(struct inode *inode, struct file *filp) {
 }
 
 static int surgical_fpga_mmap(struct file *filp, struct vm_area_struct *vma) {
-    struct smart_surgical_dev *dev = filp->private_data;
+    struct surgical_fpga_dev *dev = filp->private_data;
     unsigned long size = vma->vm_end - vma->vm_start;
     unsigned long pgoff = vma->vm_pgoff;
     unsigned long pfn;
@@ -202,7 +202,7 @@ static int surgical_fpga_mmap(struct file *filp, struct vm_area_struct *vma) {
 }
 
 static long surgical_fpga_ioctl(struct file *filp, unsigned int cmd, unsigned long arg) {
-    struct smart_surgical_dev *dev = filp->private_data;
+    struct surgical_fpga_dev *dev = filp->private_data;
     unsigned long flags;
     int ret = 0;
 
@@ -423,7 +423,7 @@ static long surgical_fpga_ioctl(struct file *filp, unsigned int cmd, unsigned lo
 }
 
 static __poll_t surgical_fpga_poll(struct file *filp, struct poll_table_struct *wait) {
-    struct smart_surgical_dev *dev = filp->private_data;
+    struct surgical_fpga_dev *dev = filp->private_data;
     __poll_t mask = 0;
     unsigned long flags;
 
@@ -439,7 +439,7 @@ static __poll_t surgical_fpga_poll(struct file *filp, struct poll_table_struct *
 }
 
 static ssize_t surgical_fpga_read(struct file *filp, char __user *buf, size_t count, loff_t *f_pos) {
-    struct smart_surgical_dev *dev = filp->private_data;
+    struct surgical_fpga_dev *dev = filp->private_data;
     uint32_t event = 0;
     unsigned long flags;
 
@@ -484,7 +484,7 @@ static int __init surgical_fpga_init(void) {
     int ret;
     uint32_t *regs;
 
-    pr_info("surgical_fpga: Initializing SmartMohs FPGA driver with 4MB DMA Ring...\n");
+    pr_info("surgical_fpga: Initializing SurgicalCore FPGA driver with 4MB DMA Ring...\n");
 
     spin_lock_init(&g_dev.lock);
     init_waitqueue_head(&g_dev.irq_wait);
@@ -568,7 +568,7 @@ free_dma:
 }
 
 static void __exit surgical_fpga_exit(void) {
-    pr_info("surgical_fpga: Unloading SmartMohs FPGA driver...\n");
+    pr_info("surgical_fpga: Unloading SurgicalCore FPGA driver...\n");
 
     hrtimer_cancel(&g_dev.dma_timer);
     device_destroy(g_dev.class, g_dev.devt);

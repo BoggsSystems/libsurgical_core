@@ -65,7 +65,7 @@ module sc_xy2_100_phy
                 clk_phase <= 1'b1; // Launch MSB with rising SENDCLK
             end
         end else begin
-            if (clk_div == HALF_BIT_CYCLES - 1) begin
+            if ({16'd0, clk_div} == HALF_BIT_CYCLES - 1) begin
                 clk_div <= 16'd0;
                 if (clk_phase == 1'b1) begin
                     // Falling edge of SENDCLK

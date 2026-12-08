@@ -34,6 +34,8 @@ struct ModelConfig {
     bool enable_structural_continuity_tracing{true};
     bool enable_inflammation_filtering{true};
     float surface_layer_thickness_mean_um{75.0f};
+    float min_target_depth_um{20.0f};
+    float max_target_depth_um{4500.0f};
 
     // Sliding Window Inference Grid & Gaussian Blending
     uint32_t window_size_x{64};

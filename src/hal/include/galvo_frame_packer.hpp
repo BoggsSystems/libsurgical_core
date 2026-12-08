@@ -10,7 +10,7 @@
 namespace SurgicalCore::HAL {
 
 /**
- * @brief Packed 64-bit galvo frame matching `smoh_pkg::galvo_frame_t` in SystemVerilog.
+ * @brief Packed 64-bit galvo frame matching `sc_pkg::galvo_frame_t` in SystemVerilog.
  *
  * Bit layout:
  *  - [15:0]  x_counts (int16_t)

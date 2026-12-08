@@ -2,6 +2,7 @@
 #include "iec62304_state_machine.hpp"
 #include "virtual_fpga_bus.hpp"
 #include <cassert>
+#include <cmath>
 #include <iostream>
 #include <chrono>
 #include <thread>
@@ -243,6 +244,134 @@ void test_ecdsa_surgeon_authorization_verification() {
     std::cout << "  -> PASSED: ECDSA P-256 surgeon signature verification & tamper rejection verified." << std::endl;
 }
 
+void test_active_galvo_physiological_stabilization() {
+    std::cout << "[Test 6] Active 120 Hz Galvo Stabilization (Breathing + Pulse vs. Cough)..." << std::endl;
+    auto watchdog = SafetyFactory::create_motion_watchdog();
+
+    MotionLimits limits{};
+    limits.max_displacement_mm = 0.020f; // Strict 20 um CerviGuard residual ceiling
+    limits.enable_active_tracking_compensation = true;
+    limits.active_tracking_capture_mm = 0.250f; // +/- 250 um docked galvo window
+    limits.tracking_slew_rate_mm_s = 1.20f;
+    limits.tracking_servo_gain = 0.94f;
+    watchdog->configure_limits(limits);
+
+    TrackingPose baseline{};
+    baseline.timestamp_ns = 1'000'000'000ULL;
+    baseline.z_mm = 150.0f;
+    baseline.confidence = 0.99f;
+    watchdog->set_reference_pose(baseline);
+
+    // 1. 360 frames (3.0 seconds @ 120 Hz) of living patient respiration (65 um @ 0.25 Hz)
+    //    + arterial pulse (20 um @ 1.2 Hz) = 85 um peak motion (> 4x the 20 um ceiling).
+    //    Must NOT false-trip because the 120 Hz galvo servo tracks within < 5 um residual error.
+    float max_raw_um = 0.0f;
+    float max_residual_um = 0.0f;
+    uint64_t ts_ns = baseline.timestamp_ns;
+    for (int f = 1; f <= 360; ++f) {
+        ts_ns += 8'333'333ULL; // 8.33 ms (120 Hz)
+        const float t_s = static_cast<float>(f) / 120.0f;
+        const float breath_mm = 0.065f * std::sin(2.0f * 3.14159265f * 0.25f * t_s);
+        const float pulse_mm = 0.020f * std::sin(2.0f * 3.14159265f * 1.20f * t_s);
+        TrackingPose p = baseline;
+        p.timestamp_ns = ts_ns;
+        p.x_mm = breath_mm + pulse_mm;
+        p.y_mm = 0.35f * pulse_mm;
+        assert(watchdog->evaluate_pose(p) == true);
+        assert(!watchdog->is_tripped());
+
+        max_raw_um = std::max(max_raw_um, watchdog->get_raw_displacement_mm() * 1000.0f);
+        max_residual_um = std::max(max_residual_um, watchdog->get_residual_error_mm() * 1000.0f);
+    }
+    assert(max_raw_um > 75.0f);
+    assert(max_residual_um < 5.0f);
+
+    // 2. Sudden uncompensated cough / speculum slip (+35 um single-frame jump) MUST trip < 50 us
+    TrackingPose cough_pose = baseline;
+    cough_pose.timestamp_ns = ts_ns + 8'333'333ULL;
+    cough_pose.x_mm = (watchdog->get_compensated_offset_mm()) + 0.035f;
+    assert(watchdog->evaluate_pose(cough_pose) == false);
+    assert(watchdog->is_tripped());
+
+    std::cout << "  -> PASSED: Peak raw motion " << max_raw_um << " um stabilized to "
+              << max_residual_um << " um residual (< 20 um); sudden cough tripped cleanly." << std::endl;
+}
+
+void test_dual_stage_aom_and_mechanical_shutter_cutoff() {
+    std::cout << "[Test 7] Dual-Stage Cutoff (<1 us Electronic AOM + ~3.8 ms Mechanical Blade)..." << std::endl;
+    auto fpga_bus = std::make_shared<VirtualFPGABus>();
+    auto sm = std::make_shared<IEC62304StateMachine>(fpga_bus);
+
+    assert(sm->transition_to(SurgicalState::PLANNING));
+    SurgeonAuthorization auth{};
+    auth.surgeon_id = "DR_01";
+    auth.plan_hash_sha256 = "hash";
+    auth.is_valid = true;
+    auth.signature[0] = 0xAA;
+    assert(sm->authorize_plan(auth));
+    assert(sm->transition_to(SurgicalState::ARMED_READY));
+    assert(fpga_bus->read_reg32(FPGARegisters::REG_AOM_RF_STATE) ==
+           static_cast<uint32_t>(AomGateState::ARMED_GATED));
+
+    sm->set_foot_pedal_pressed(true);
+    assert(sm->transition_to(SurgicalState::ACTIVE_ABLATION));
+    assert(fpga_bus->read_reg32(FPGARegisters::REG_AOM_RF_STATE) ==
+           static_cast<uint32_t>(AomGateState::ACTIVE_PULSING));
+
+    // Nominal motion trip: Stage 1 AOM blanks < 1.0 us; Stage 2 blade closes ~3.8 ms
+    sm->trip_interlock(InterlockSource::MOTION_WATCHDOG_DISPLACEMENT, "Motion trip");
+    const auto status = fpga_bus->get_interlock_status();
+    assert(status.aom_state == AomGateState::BLANKED_SAFE);
+    assert(status.aom_cutoff_latency_us < 1.0f);
+    assert(status.shutter_close_time_ms < 5.0f);
+    assert(sm->reset_interlock());
+
+    // Simulated stuck mechanical blade (> 6.0 ms): AOM still blanks < 1.0 us AND reset is blocked
+    fpga_bus->set_simulated_shutter_stuck(true);
+    fpga_bus->trip_interlock(InterlockCause::MOTION_WATCHDOG);
+    const auto stuck_status = fpga_bus->get_interlock_status();
+    assert(stuck_status.aom_state == AomGateState::BLANKED_SAFE);
+    assert(stuck_status.active_fault == InterlockCause::SHUTTER_STUCK_OPEN);
+    assert(fpga_bus->reset_interlock() == false);
+    fpga_bus->set_simulated_shutter_stuck(false);
+    assert(fpga_bus->reset_interlock() == true);
+
+    std::cout << "  -> PASSED: Stage 1 AOM (" << status.aom_cutoff_latency_us
+              << " us) + Stage 2 Blade (" << status.shutter_close_time_ms
+              << " ms) & stuck-blade lockout verified." << std::endl;
+}
+
+void test_plume_vent_lockout_and_aiming_reticle_gate() {
+    std::cout << "[Test 8] Sealed Plume Vacuum-Vent Lockout (5.0s ULPA Flush) & 635nm Reticle Gate..." << std::endl;
+    auto fpga_bus = std::make_shared<VirtualFPGABus>();
+    assert(fpga_bus->read_reg32(FPGARegisters::REG_MANIFOLD_VENT_ALLOW) == 1u);
+
+    // Aiming reticle allowed while AOM is BLANKED_SAFE
+    fpga_bus->write_reg32(FPGARegisters::REG_AIMING_BEAM_CTRL, 1u);
+    assert(fpga_bus->read_reg32(FPGARegisters::REG_AIMING_BEAM_CTRL) == 1u);
+
+    // Arming AOM automatically blanks aiming reticle
+    fpga_bus->write_reg32(FPGARegisters::REG_AOM_RF_STATE, static_cast<uint32_t>(AomGateState::ARMED_GATED));
+    assert(fpga_bus->read_reg32(FPGARegisters::REG_AIMING_BEAM_CTRL) == 0u);
+
+    // Vaporizing tissue locks vacuum vent (REG_MANIFOLD_VENT_ALLOW = 0) and rejects manual override
+    GalvoCommand cmd{};
+    cmd.is_positive_margin = true;
+    assert(fpga_bus->submit_galvo_command(cmd));
+    assert(fpga_bus->read_reg32(FPGARegisters::REG_MANIFOLD_VENT_ALLOW) == 0u);
+    fpga_bus->write_reg32(FPGARegisters::REG_MANIFOLD_VENT_ALLOW, 1u);
+    assert(fpga_bus->read_reg32(FPGARegisters::REG_MANIFOLD_VENT_ALLOW) == 0u);
+
+    // Short flush (< 5.0s) or active AOM rejected; full 5.0s @ 28.5 L/min with AOM blanked unlocks vent
+    fpga_bus->write_reg32(FPGARegisters::REG_AOM_RF_STATE, static_cast<uint32_t>(AomGateState::BLANKED_SAFE));
+    assert(!fpga_bus->complete_post_ablation_flush(2.5f, 28.5f));
+    assert(fpga_bus->read_reg32(FPGARegisters::REG_MANIFOLD_VENT_ALLOW) == 0u);
+    assert(fpga_bus->complete_post_ablation_flush(5.0f, 28.5f));
+    assert(fpga_bus->read_reg32(FPGARegisters::REG_MANIFOLD_VENT_ALLOW) == 1u);
+
+    std::cout << "  -> PASSED: Vacuum-vent plume lockout & 635nm reticle interlock verified." << std::endl;
+}
+
 int main() {
     std::cout << "============================================================" << std::endl;
     std::cout << "  SurgicalCore: Phase 9 Safety Watchdog & State Machine Tests" << std::endl;
@@ -254,6 +383,9 @@ int main() {
         test_deadman_pedal_and_estop();
         test_fault_injection_harness();
         test_ecdsa_surgeon_authorization_verification();
+        test_active_galvo_physiological_stabilization();
+        test_dual_stage_aom_and_mechanical_shutter_cutoff();
+        test_plume_vent_lockout_and_aiming_reticle_gate();
 
         std::cout << "============================================================" << std::endl;
         std::cout << "  ALL 4 SAFETY TEST SUITES PASSED (100% IEC 62304 COMPLIANCE)" << std::endl;

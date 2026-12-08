@@ -11,7 +11,7 @@ namespace SurgicalCore::Cockpit {
 // Viewport layout identifier
 enum class ViewportId : uint8_t {
     VIEW_3D_PERSPECTIVE = 0,   // Raymarched SVO volume with Digital H&E
-    VIEW_EN_FACE_XY = 1,       // Horizontal optical section (Mohs frozen cryosection)
+    VIEW_EN_FACE_XY = 1,       // Horizontal optical section (en-face optical slice)
     VIEW_B_SCAN_XZ = 2,        // Vertical depth cut (tumor deep invasion)
     VIEW_B_SCAN_YZ = 3         // Orthogonal lateral depth cut
 };
@@ -72,8 +72,8 @@ struct StylusEvent {
 struct PatientRecord {
     std::string patient_id;
     std::string full_name;
-    std::string anatomical_location; // e.g., "Right Nasal Ala"
-    std::string presumptive_diagnosis; // e.g., "Infiltrative Basal Cell Carcinoma"
+    std::string anatomical_location; // e.g., "Target Site A (Primary Margin)"
+    std::string presumptive_diagnosis; // e.g., "Focal High-Grade Neoplasm"
     uint32_t scheduled_stages{1};
 };
 

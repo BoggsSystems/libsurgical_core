@@ -23,61 +23,61 @@ void test_tissue_volume_allocation() {
 
     VoxelSample sample;
     sample.refractive_index = 1.45f;
-    sample.classification = HistologyClass::STRATUM_CORNEUM;
+    sample.classification = HistologyClass::SURFACE_LAYER;
     vol.set_sample(10, 10, 5, sample);
 
     auto retrieved = vol.get_sample(10, 10, 5);
     assert(std::abs(retrieved.refractive_index - 1.45f) < 1e-4f);
-    assert(retrieved.classification == HistologyClass::STRATUM_CORNEUM);
+    assert(retrieved.classification == HistologyClass::SURFACE_LAYER);
     std::cout << "       -> PASS\n";
 }
 
-void test_normal_skin_layers() {
-    std::cout << "[TEST] Normal Skin Layer Stratification & Rete Ridges...\n";
+void test_layered_tissue_stratification() {
+    std::cout << "[TEST] Layered Tissue Stratification & Basement Membrane Undulation...\n";
     TissueVolume vol(64, 64, 64, {1.2f, 1.2f, 1.2f});
-    NormalSkinBuilder builder;
+    LayeredTissueBuilder builder;
     builder.build(vol);
 
-    // Voxel at top surface (z=0) must be Stratum Corneum
+    // Voxel at top surface (z=0) must be Surface Layer
     auto top_sample = vol.get_sample(32, 32, 0);
-    assert(top_sample.classification == HistologyClass::STRATUM_CORNEUM);
+    assert(top_sample.classification == HistologyClass::SURFACE_LAYER);
     assert(top_sample.refractive_index > 1.45f);
 
-    // Deep voxel (z=55, ~66 um deep) should be viable epidermis or papillary dermis
+    // Deep voxel (z=55, ~66 um deep) should be surface epithelium or subsurface stroma
     auto mid_sample = vol.get_sample(32, 32, 55);
-    assert(mid_sample.classification != HistologyClass::STRATUM_CORNEUM);
+    assert(mid_sample.classification != HistologyClass::SURFACE_LAYER);
     std::cout << "       -> PASS\n";
 }
 
 void test_tumor_injection_and_composition() {
-    std::cout << "[TEST] Tumor Injection (Nodular, Infiltrative, SCC, MIS)...\n";
+    std::cout << "[TEST] Tumor Injection (Solid Nodular, Infiltrative Strands, Invasive Nests, Superficial Spread)...\n";
     TissueComposer composer;
 
-    // Test Infiltrative BCC
+    // Test Infiltrative Strands
     PhantomRecipe recipe_inf;
     recipe_inf.width_voxels = 64;
     recipe_inf.height_voxels = 64;
     recipe_inf.depth_voxels = 48;
-    recipe_inf.tumor_type = TumorType::BCC_INFILTRATIVE;
+    recipe_inf.tumor_type = TumorType::INFILTRATIVE_STRANDS;
     recipe_inf.tumor_center_um = {38.0f, 38.0f, 30.0f};
     recipe_inf.tumor_radius_um = 20.0f;
 
     TissueVolume vol_inf = composer.generate_phantom(recipe_inf);
-    bool found_bcc = false;
+    bool found_infiltrative = false;
     for (size_t i = 0; i < vol_inf.total_voxels(); ++i) {
-        if (vol_inf.classifications()[i] == HistologyClass::BCC_INFILTRATIVE_SCLEROSING) {
-            found_bcc = true;
+        if (vol_inf.classifications()[i] == HistologyClass::INFILTRATIVE_PATHOLOGY) {
+            found_infiltrative = true;
             break;
         }
     }
-    assert(found_bcc);
+    assert(found_infiltrative);
 
-    // Test Nodular BCC
-    recipe_inf.tumor_type = TumorType::BCC_NODULAR;
+    // Test Solid Nodular
+    recipe_inf.tumor_type = TumorType::SOLID_NODULAR;
     TissueVolume vol_nod = composer.generate_phantom(recipe_inf);
     bool found_nod = false;
     for (size_t i = 0; i < vol_nod.total_voxels(); ++i) {
-        if (vol_nod.classifications()[i] == HistologyClass::BCC_NODULAR) {
+        if (vol_nod.classifications()[i] == HistologyClass::TARGET_NODULAR) {
             found_nod = true;
             break;
         }
@@ -135,7 +135,7 @@ int main() {
               << "========================================================\n";
 
     test_tissue_volume_allocation();
-    test_normal_skin_layers();
+    test_layered_tissue_stratification();
     test_tumor_injection_and_composition();
     test_wave_optics_and_noise();
 

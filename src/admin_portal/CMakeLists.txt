@@ -27,10 +27,10 @@ target_include_directories(surgical_admin_portal PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/../cockpit/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../safety/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../hal/include
-    ${CMAKE_SOURCE_DIR}/src/ai/include
-    ${CMAKE_SOURCE_DIR}/src/ai/core
-    ${CMAKE_SOURCE_DIR}/src/engine/oct_reconstruction/include
-    ${CMAKE_SOURCE_DIR}/src/engine/oct_reconstruction/sim
+    ${SURGICAL_CORE_ROOT_DIR}/src/ai/include
+    ${SURGICAL_CORE_ROOT_DIR}/src/ai/core
+    ${SURGICAL_CORE_ROOT_DIR}/src/engine/oct_reconstruction/include
+    ${SURGICAL_CORE_ROOT_DIR}/src/engine/oct_reconstruction/sim
 )
 
 target_link_libraries(surgical_admin_portal PUBLIC

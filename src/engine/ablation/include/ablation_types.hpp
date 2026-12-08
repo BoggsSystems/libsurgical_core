@@ -13,6 +13,12 @@ namespace SurgicalCore::Ablation {
 using Point3D = SurgicalCore::Registration::Point3D;
 using Vector3D = SurgicalCore::Registration::Vector3D;
 
+// Adaptive Two-Gear Laser Operating Mode (Bulk Rapid Removal vs. Boundary Feathering)
+enum class AblationGear : uint8_t {
+    BULK_RAPID = 0,           // High-rep bulk removal safely far from critical boundary
+    PRECISION_FEATHERING = 1  // Sub-cavitation cold erase inside boundary shell
+};
+
 // Physical parameters of the cold femtosecond laser
 struct LaserParams {
     float pulse_width_fs{350.0f};           // < 400 fs for non-thermal optical breakdown
@@ -55,7 +61,7 @@ struct AblationCrater {
     float total_optical_energy_delivered_j{0.0f};
 };
 
-// Verification report for automated closed-loop Mohs surgery
+// Verification report for automated closed-loop surgical margin resection
 struct ClosedLoopVerification {
     uint32_t stage_index{1};
     uint64_t initial_tumor_voxels{0};
@@ -64,7 +70,15 @@ struct ClosedLoopVerification {
     float margin_clearance_percentage{100.0f};
     float deepest_residual_margin_um{0.0f};
     bool is_negative_margin{true};          // 100% negative margins achieved
+    bool veto_triggered{false};             // True if indication policy vetoed resection
+    std::string veto_reason;                // Human-readable clinical veto reason
     std::string cryptographic_signoff_hash;
+
+    // Rolling 64^3 dirty-brick closed-loop telemetry (< 20 ms SLA)
+    uint32_t streaming_slabs_processed{0};
+    uint32_t bar0_fifo_frames_pushed{0};
+    float mean_slab_loop_latency_ms{0.0f};
+    float p99_slab_loop_latency_ms{0.0f};
 };
 
 // Real-time ablation telemetry

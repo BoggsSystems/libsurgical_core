@@ -25,6 +25,12 @@ public:
     bool save_calibration_record(const GalvoCalibrationRecord& record) override;
     std::vector<GalvoCalibrationRecord> get_calibration_history() override;
 
+    bool save_indication_packet(const std::string& cart_id, const std::string& packet_json) override;
+    bool load_indication_packet(const std::string& cart_id, std::string& out_packet_json) const override;
+    bool clear_indication_packet(const std::string& cart_id) override;
+    bool save_commissioned_state(const std::string& cart_id, bool commissioned) override;
+    [[nodiscard]] bool is_commissioned(const std::string& cart_id) const override;
+
     [[nodiscard]] const std::filesystem::path& get_store_path() const noexcept {
         return store_path_;
     }

@@ -24,7 +24,7 @@ public:
         UncertaintyMap& out_uncertainty
     ) const;
 
-    // Helper to map 2D angle (radians) to Mohs surgical clock sector (1 to 12)
+    // Helper to map 2D angle (radians) to circumferential surgical clock sector (1 to 12)
     [[nodiscard]] static uint32_t angle_to_clock_sector(float angle_rad) noexcept;
 
 private:

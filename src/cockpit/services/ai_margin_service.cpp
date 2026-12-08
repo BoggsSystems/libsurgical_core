@@ -99,7 +99,7 @@ bool AIMarginService::simulate_optical_sweep(uint32_t slice_count) {
     const uint32_t D = 32;
     std::vector<float> bscan(W * D, 22.0f);
 
-    // Simulate infiltrative BCC tumor boundary near 3:00 (X ~ 26, Z ~ 16)
+    // Simulate infiltrative residual tumor boundary near 3:00 (X ~ 26, Z ~ 16)
     for (uint32_t x = 20; x < 28; ++x) {
         for (uint32_t z = 12; z < 20; ++z) {
             bscan[z * W + x] = 58.0f; // High optical backscatter

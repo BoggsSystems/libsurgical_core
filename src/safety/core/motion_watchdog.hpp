@@ -23,6 +23,10 @@ public:
     [[nodiscard]] SafetyTripRecord get_last_trip() const noexcept override;
     void reset_watchdog() override;
 
+    [[nodiscard]] float get_raw_displacement_mm() const noexcept override;
+    [[nodiscard]] float get_compensated_offset_mm() const noexcept override;
+    [[nodiscard]] float get_residual_error_mm() const noexcept override;
+
     void register_trip_callback(FastTripCallback cb) override;
 
 private:
@@ -30,6 +34,13 @@ private:
     TrackingPose reference_pose_{};
     TrackingPose last_pose_{};
     bool has_reference_{false};
+
+    float comp_x_mm_{0.0f};
+    float comp_y_mm_{0.0f};
+    float comp_z_mm_{0.0f};
+    float raw_displacement_mm_{0.0f};
+    float compensated_offset_mm_{0.0f};
+    float residual_error_mm_{0.0f};
 
     std::atomic<bool> is_tripped_{false};
     SafetyTripRecord last_trip_{};

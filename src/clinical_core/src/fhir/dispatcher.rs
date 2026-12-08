@@ -16,8 +16,9 @@ impl FhirDispatcher {
         let json_payload = report.to_fhir_json();
         
         // In local/sandbox/mock testing, validate format integrity
+        let expected_code = format!("\"code\": \"{}\"", report.effective_loinc_code());
         if json_payload.contains("\"resourceType\": \"DiagnosticReport\"")
-            && json_payload.contains("\"code\": \"74043-1\"")
+            && json_payload.contains(&expected_code)
         {
             let report_id = format!("FHIR_DR_{}_{}", report.patient_id, report.stage_index);
             Ok(report_id)

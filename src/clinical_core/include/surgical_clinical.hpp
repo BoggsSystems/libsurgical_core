@@ -33,6 +33,8 @@ struct ClinicalStageExportRequest {
     uint32_t dim_x;
     uint32_t dim_y;
     uint32_t dim_z;
+    const char* procedure_snomed_code;
+    const char* report_loinc_code;
 };
 
 struct ClinicalSpoolStats {
@@ -102,6 +104,8 @@ struct StageExportRequest {
     uint32_t dim_x{256};
     uint32_t dim_y{256};
     uint32_t dim_z{128};
+    std::string procedure_snomed_code{};
+    std::string report_loinc_code{};
 };
 
 enum class CircuitState : uint32_t {
@@ -185,6 +189,8 @@ public:
         c_req.dim_x = req.dim_x;
         c_req.dim_y = req.dim_y;
         c_req.dim_z = req.dim_z;
+        c_req.procedure_snomed_code = req.procedure_snomed_code.empty() ? nullptr : req.procedure_snomed_code.c_str();
+        c_req.report_loinc_code = req.report_loinc_code.empty() ? nullptr : req.report_loinc_code.c_str();
 
         char job_buf[128] = {0};
         int res = surgical_clinical_export_stage(handle_, &c_req, volume_bytes, volume_len, job_buf, sizeof(job_buf));

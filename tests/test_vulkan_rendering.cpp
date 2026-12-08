@@ -82,12 +82,12 @@ void test_vulkan_device_initialization_and_push_constants() {
 void test_vulkan_svo_volume_raymarching() {
     std::cout << "[TEST] Vulkan SVO Volume Raymarching with Digital H&E...\n";
 
-    // Synthetic skin volume with nodular BCC
+    // Synthetic layered tissue volume with solid nodular lesion
     PhantomRecipe recipe;
     recipe.width_voxels = 64;
     recipe.height_voxels = 64;
     recipe.depth_voxels = 48;
-    recipe.tumor_type = TumorType::BCC_NODULAR;
+    recipe.tumor_type = TumorType::SOLID_NODULAR;
     recipe.tumor_center_um = {38.0f, 38.0f, 25.0f};
     recipe.tumor_radius_um = 15.0f;
 
@@ -141,7 +141,7 @@ void test_vulkan_marching_cubes_live_surface() {
     std::cout << "[TEST] Live Marching Cubes Iso-Surface Extraction on Volume...\n";
 
     SVOVolume svo(48, 48, 32, {1.5f, 1.5f, 1.5f});
-    // Fill volume with a spherical tumor core (60 dB) inside dermis (35 dB)
+    // Fill volume with a spherical tumor core (60 dB) inside stroma (35 dB)
     for (uint32_t z = 0; z < 32; ++z) {
         for (uint32_t y = 0; y < 48; ++y) {
             for (uint32_t x = 0; x < 48; ++x) {
@@ -159,7 +159,7 @@ void test_vulkan_marching_cubes_live_surface() {
     VulkanRenderer renderer;
     renderer.bind_volume(svo);
 
-    // Extract Marching Cubes surface at skin threshold (25 dB) and tumor threshold (50 dB)
+    // Extract Marching Cubes surface at tissue threshold (25 dB) and tumor threshold (50 dB)
     bool extracted = renderer.extract_and_bind_marching_cubes_surface(25.0f, 50.0f);
     assert(extracted);
 

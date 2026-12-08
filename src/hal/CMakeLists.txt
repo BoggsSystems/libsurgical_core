@@ -9,6 +9,9 @@ set(HAL_SOURCES
     ${HAL_VIRTUAL_DIR}/virtual_fpga_bus.cpp
     ${HAL_VIRTUAL_DIR}/virtual_stereo_camera.cpp
     ${HAL_VIRTUAL_DIR}/vhal_factory.cpp
+    ${HAL_VIRTUAL_DIR}/sensor_multiplexer_ring.cpp
+    ${HAL_VIRTUAL_DIR}/multimodal_sensor_twins.cpp
+    ${HAL_VIRTUAL_DIR}/multimodal_actuator_drivers.cpp
 )
 
 set(HAL_HEADERS
@@ -16,11 +19,16 @@ set(HAL_HEADERS
     ${HAL_INCLUDE_DIR}/fpga_bus_interface.hpp
     ${HAL_INCLUDE_DIR}/galvo_frame_packer.hpp
     ${HAL_INCLUDE_DIR}/stereo_camera_interface.hpp
+    ${HAL_INCLUDE_DIR}/sensor_driver_interface.hpp
+    ${HAL_INCLUDE_DIR}/actuator_driver_interface.hpp
     ${HAL_VIRTUAL_DIR}/lockfree_ring_buffer.hpp
     ${HAL_VIRTUAL_DIR}/virtual_framegrabber.hpp
     ${HAL_VIRTUAL_DIR}/virtual_fpga_bus.hpp
     ${HAL_VIRTUAL_DIR}/virtual_stereo_camera.hpp
     ${HAL_VIRTUAL_DIR}/vhal_factory.hpp
+    ${HAL_VIRTUAL_DIR}/sensor_multiplexer_ring.hpp
+    ${HAL_VIRTUAL_DIR}/multimodal_sensor_twins.hpp
+    ${HAL_VIRTUAL_DIR}/multimodal_actuator_drivers.hpp
 )
 
 find_package(verilator QUIET)
@@ -48,7 +56,7 @@ target_include_directories(surgical_hal PUBLIC
 )
 
 if(verilator_FOUND)
-    set(RTL_DIR ${CMAKE_SOURCE_DIR}/hardware/rtl)
+    set(RTL_DIR ${SURGICAL_CORE_ROOT_DIR}/hardware/rtl)
     verilate(surgical_hal
         PREFIX Vsc_fpga_top
         TOP_MODULE sc_fpga_top
@@ -58,6 +66,10 @@ if(verilator_FOUND)
             ${RTL_DIR}/sc_safety_saf01.sv
             ${RTL_DIR}/sc_pacer_20khz.sv
             ${RTL_DIR}/sc_xy2_100_phy.sv
+            ${RTL_DIR}/sc_hifu_spi_phy.sv
+            ${RTL_DIR}/sc_robot_canfd_phy.sv
+            ${RTL_DIR}/sc_ire_hv_phy.sv
+            ${RTL_DIR}/sc_actuator_demux.sv
             ${RTL_DIR}/sc_reg_axi_lite.sv
             ${RTL_DIR}/sc_fpga_top.sv
     )

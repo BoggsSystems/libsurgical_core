@@ -29,9 +29,9 @@ using namespace SurgicalCore::Simulation;
 // Helper to obtain active FPGA bus (Linux hardware driver if present, otherwise VirtualFPGABus)
 std::shared_ptr<IFPGABus> create_test_fpga_bus() {
 #ifdef __linux__
-    auto linux_bus = std::make_shared<LinuxFPGABus>("/dev/smart_mohs_fpga0");
+    auto linux_bus = std::make_shared<LinuxFPGABus>("/dev/surgical_fpga0");
     if (linux_bus->is_connected()) {
-        std::cout << "  [HAL] Attached to physical Linux kernel driver: /dev/smart_mohs_fpga0\n";
+        std::cout << "  [HAL] Attached to physical Linux kernel driver: /dev/surgical_fpga0\n";
         return linux_bus;
     }
 #endif
@@ -122,7 +122,7 @@ void test_multi_pattern_trajectory_planning() {
     laser.pulse_energy_uj = 2.5f;
     laser.repetition_rate_khz = 200.0f;
 
-    // Create a circular cluster of margin points (nodular BCC nest radius 1.2 mm)
+    // Create a circular cluster of margin points (solid nodular lesion radius 1.2 mm)
     std::vector<Point3D> targets;
     for (int deg = 0; deg < 360; deg += 15) {
         float rad = static_cast<float>(deg) * 3.14159265f / 180.0f;
@@ -167,7 +167,7 @@ void test_closed_loop_hardware_ablation() {
     recipe.width_voxels = 64;
     recipe.height_voxels = 64;
     recipe.depth_voxels = 48;
-    recipe.tumor_type = TumorType::BCC_NODULAR;
+    recipe.tumor_type = TumorType::SOLID_NODULAR;
     recipe.tumor_center_um = {38.0f, 38.0f, 25.0f};
     recipe.tumor_radius_um = 12.0f;
 
@@ -255,6 +255,53 @@ void benchmark_hardware_queue_throughput() {
     std::cout << "[Test 5 PASSED]\n\n";
 }
 
+void test_streaming_dirty_brick_closed_loop_bar0() {
+    std::cout << "[Test 6] Testing Streaming 64^3 Dirty-Brick Closed-Loop + BAR0 FIFO Push...\n";
+
+    PhantomRecipe recipe;
+    recipe.width_voxels = 64;
+    recipe.height_voxels = 80;
+    recipe.depth_voxels = 64;
+    recipe.tumor_type = TumorType::SOLID_NODULAR;
+    recipe.tumor_center_um = {38.0f, 45.0f, 30.0f};
+    recipe.tumor_radius_um = 14.0f;
+
+    TissueComposer composer;
+    TissueVolume sim_vol = composer.generate_phantom(recipe);
+
+    SurgicalCore::Reconstruction::SVOVolume volume(64, 80, 64);
+    for (uint32_t y = 0; y < 80; ++y) {
+        for (uint32_t x = 0; x < 64; ++x) {
+            for (uint32_t z = 0; z < 64; ++z) {
+                const auto s = sim_vol.get_sample(x, y, z);
+                volume.set_voxel(x, y, z, s.backscatter_efficiency * 500.0f + 25.0f);
+            }
+        }
+    }
+
+    auto bus = create_test_fpga_bus();
+    auto vbus = std::dynamic_pointer_cast<VirtualFPGABus>(bus);
+    if (vbus) {
+        vbus->set_watchdog_timeout_ms(1000);
+    }
+    bus->reset_interlock();
+
+    auto planner = std::make_shared<GalvoTrajectoryPlanner>();
+    auto simulator = std::make_shared<FemtosecondAblationSimulator>();
+    ClosedLoopSurgicalController controller(planner, simulator, bus);
+
+    const auto report = controller.execute_streaming_closed_loop(volume, 4);
+    std::cout << "  - Streaming 64^3 Slabs Processed: " << report.streaming_slabs_processed << "\n";
+    std::cout << "  - BAR0 64-Bit Frames Pushed:      " << report.bar0_fifo_frames_pushed << "\n";
+    std::cout << "  - Slab Loop Mean / p99 Latency:   " << report.mean_slab_loop_latency_ms
+              << " ms / " << report.p99_slab_loop_latency_ms << " ms\n";
+
+    assert(report.streaming_slabs_processed == 5); // (80 - 64)/4 + 1 = 5 rolling slabs
+    assert(report.bar0_fifo_frames_pushed > 0);
+    assert(report.p99_slab_loop_latency_ms <= 20.0f);
+    std::cout << "[Test 6 PASSED]\n\n";
+}
+
 int main() {
     std::cout << "==================================================================\n";
     std::cout << "   SurgicalCore Laser Toolpath Planner & Galvo Hardware Queue Suite  \n";
@@ -266,6 +313,7 @@ int main() {
         test_multi_pattern_trajectory_planning();
         test_closed_loop_hardware_ablation();
         benchmark_hardware_queue_throughput();
+        test_streaming_dirty_brick_closed_loop_bar0();
 
         std::cout << "==================================================================\n";
         std::cout << "   ALL GALVO HARDWARE QUEUE TESTS PASSED (100% SUCCESS)          \n";

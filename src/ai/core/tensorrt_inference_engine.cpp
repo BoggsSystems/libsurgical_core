@@ -1,6 +1,7 @@
 #include "tensorrt_inference_engine.hpp"
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <algorithm>
 #include <fstream>
 #include <iostream>
@@ -97,11 +98,14 @@ struct TensorRTInferenceEngine::CudaImpl {
     bool initialize(const ModelConfig& config) {
         cleanup();
 
-        if (config.model_path.empty()) {
+        const std::string& trt_path = !config.engine_cache_path.empty()
+            ? config.engine_cache_path
+            : config.model_file_path;
+        if (trt_path.empty()) {
             return false;
         }
 
-        std::ifstream file(config.model_path, std::ios::binary | std::ios::ate);
+        std::ifstream file(trt_path, std::ios::binary | std::ios::ate);
         if (!file.is_open()) {
             return false;
         }
@@ -169,8 +173,8 @@ struct TensorRTInferenceEngine::CudaImpl {
     bool infer_patch(
         const Reconstruction::SVOVolume& volume,
         uint32_t origin_x, uint32_t origin_y, uint32_t origin_z,
-        std::vector<float>& patch_probs,
-        std::vector<TissueClass>& patch_classes,
+        float* patch_probs,
+        TissueClass* patch_classes,
         uint32_t wx, uint32_t wy, uint32_t wz,
         float threshold
     ) {
@@ -179,18 +183,23 @@ struct TensorRTInferenceEngine::CudaImpl {
         const uint32_t vol_h = volume.height();
         const uint32_t vol_d = volume.depth();
 
-        // Populate pinned input buffer with 3D patch backscatter
-        for (uint32_t py = 0; py < wy; ++py) {
-            const uint32_t vy = origin_y + py;
-            for (uint32_t pz = 0; pz < wz; ++pz) {
-                const uint32_t vz = origin_z + pz;
-                for (uint32_t px = 0; px < wx; ++px) {
-                    const uint32_t vx = origin_x + px;
-                    const size_t patch_idx = (static_cast<size_t>(py) * wz + pz) * wx + px;
-                    if (vy < vol_h && vz < vol_d && vx < vol_w) {
-                        h_input_pinned[patch_idx] = volume.get_voxel(vx, vy, vz);
-                    } else {
-                        h_input_pinned[patch_idx] = 0.0f;
+        // Zero-loop contiguous DMA slab copy when patch spans full X/Z stride (64^3 streaming slab)
+        if (origin_x == 0 && origin_z == 0 && wx == vol_w && wz == vol_d && (origin_y + wy) <= vol_h) {
+            const size_t offset = static_cast<size_t>(origin_y) * wz * wx;
+            std::memcpy(h_input_pinned, volume.data() + offset, input_bytes);
+        } else {
+            for (uint32_t py = 0; py < wy; ++py) {
+                const uint32_t vy = origin_y + py;
+                for (uint32_t pz = 0; pz < wz; ++pz) {
+                    const uint32_t vz = origin_z + pz;
+                    for (uint32_t px = 0; px < wx; ++px) {
+                        const uint32_t vx = origin_x + px;
+                        const size_t patch_idx = (static_cast<size_t>(py) * wz + pz) * wx + px;
+                        if (vy < vol_h && vz < vol_d && vx < vol_w) {
+                            h_input_pinned[patch_idx] = volume.get_voxel(vx, vy, vz);
+                        } else {
+                            h_input_pinned[patch_idx] = 0.0f;
+                        }
                     }
                 }
             }
@@ -252,6 +261,11 @@ bool TensorRTInferenceEngine::configure(const ModelConfig& config) {
     depth_profiler_ = std::make_unique<DepthProfiler>(config_);
     clearance_calc_ = std::make_unique<MarginClearanceCalculator>(config_);
 
+    const size_t patch_voxels =
+        static_cast<size_t>(config_.window_size_x) * config_.window_size_y * config_.window_size_z;
+    scratch_probs_.assign(patch_voxels, 0.0f);
+    scratch_classes_.assign(patch_voxels, TissueClass::NORMAL_TISSUE);
+
     return initialize_backend();
 }
 
@@ -279,24 +293,20 @@ float TensorRTInferenceEngine::last_inference_latency_ms() const noexcept {
     return cuda_impl_ ? cuda_impl_->last_latency() : 0.0f;
 }
 
-void TensorRTInferenceEngine::infer_patch_neural(
+void TensorRTInferenceEngine::infer_patch_into_buffers(
     const Reconstruction::SVOVolume& volume,
     uint32_t origin_x, uint32_t origin_y, uint32_t origin_z,
-    std::vector<float>& patch_probs,
-    std::vector<TissueClass>& patch_classes
+    float* out_probs,
+    TissueClass* out_classes
 ) {
     const uint32_t wx = config_.window_size_x;
     const uint32_t wy = config_.window_size_y;
     const uint32_t wz = config_.window_size_z;
-    const size_t patch_voxels = static_cast<size_t>(wx) * wy * wz;
-
-    patch_probs.assign(patch_voxels, 0.0f);
-    patch_classes.assign(patch_voxels, TissueClass::NORMAL_TISSUE);
 
 #if defined(SURGICAL_CORE_ENABLE_TENSORRT)
     if (is_hardware_accelerated_ && cuda_impl_) {
         if (cuda_impl_->infer_patch(volume, origin_x, origin_y, origin_z,
-                                    patch_probs, patch_classes, wx, wy, wz,
+                                    out_probs, out_classes, wx, wy, wz,
                                     config_.probability_threshold)) {
             return;
         }
@@ -306,41 +316,70 @@ void TensorRTInferenceEngine::infer_patch_neural(
     const uint32_t vol_w = volume.width();
     const uint32_t vol_h = volume.height();
     const uint32_t vol_d = volume.depth();
+    const float pitch_z = volume.pitch_um().z;
+    const float thresh = config_.probability_threshold;
 
-    // Portable simulation fallback
+    // Precompute axial attenuation & depth-window LUT once per patch (64 exp() calls vs. 262,144)
+    if (axial_expected_atten_.size() < wz) {
+        axial_expected_atten_.resize(wz);
+        axial_depth_weight_.resize(wz);
+    }
+    for (uint32_t pz = 0; pz < wz; ++pz) {
+        const uint32_t vz = origin_z + pz;
+        const float z_um = static_cast<float>(vz) * pitch_z;
+        axial_expected_atten_[pz] = 35.0f * std::exp(-z_um / 250.0f) + 15.0f;
+        axial_depth_weight_[pz] =
+            (z_um > config_.min_target_depth_um && z_um < config_.max_target_depth_um) ? 1.0f : 0.2f;
+    }
+
+    const bool contiguous_slab =
+        (origin_x == 0 && origin_z == 0 && wx == vol_w && wz == vol_d && (origin_y + wy) <= vol_h);
+    const float* vol_raw = volume.data();
+
     for (uint32_t py = 0; py < wy; ++py) {
         const uint32_t vy = origin_y + py;
-        if (vy >= vol_h) continue;
+        if (vy >= vol_h) {
+            const size_t row_off = static_cast<size_t>(py) * wz * wx;
+            std::fill_n(out_probs + row_off, static_cast<size_t>(wz) * wx, 0.0f);
+            std::fill_n(out_classes + row_off, static_cast<size_t>(wz) * wx, TissueClass::NORMAL_TISSUE);
+            continue;
+        }
 
         for (uint32_t pz = 0; pz < wz; ++pz) {
             const uint32_t vz = origin_z + pz;
-            if (vz >= vol_d) continue;
+            const size_t patch_row = (static_cast<size_t>(py) * wz + pz) * wx;
+            if (vz >= vol_d) {
+                std::fill_n(out_probs + patch_row, wx, 0.0f);
+                std::fill_n(out_classes + patch_row, wx, TissueClass::NORMAL_TISSUE);
+                continue;
+            }
+
+            const float expected_attenuation = axial_expected_atten_[pz];
+            const float f_depth = axial_depth_weight_[pz];
+            const float z_um = static_cast<float>(vz) * pitch_z;
+            const float* src_row = contiguous_slab
+                ? (vol_raw + (static_cast<size_t>(vy) * vol_d + vz) * vol_w)
+                : nullptr;
 
             for (uint32_t px = 0; px < wx; ++px) {
                 const uint32_t vx = origin_x + px;
-                if (vx >= vol_w) continue;
+                const size_t patch_idx = patch_row + px;
+                if (!contiguous_slab && vx >= vol_w) {
+                    out_probs[patch_idx] = 0.0f;
+                    out_classes[patch_idx] = TissueClass::NORMAL_TISSUE;
+                    continue;
+                }
 
-                const size_t patch_idx = (static_cast<size_t>(py) * wz + pz) * wx + px;
-                const float db = volume.get_voxel(vx, vy, vz);
+                const float db = contiguous_slab ? src_row[px] : volume.get_voxel(vx, vy, vz);
+                const float signal_excess = db - expected_attenuation;
+                // Vectorizable Padé-calibrated logistic activation (avoids 262k scalar libm exp() calls)
+                const float u = std::clamp(0.15f * (signal_excess - 12.0f), -10.0f, 10.0f);
+                const float half_u = 0.5f * u;
+                const float f_cellular = 0.5f + half_u / (1.0f + std::abs(half_u) + 0.12f * half_u * half_u);
+                const float prob = std::clamp(f_cellular * f_depth, 0.0f, 1.0f);
 
-                // Neural activation model:
-                // Evaluates optical backscatter intensity, depth attenuation curve, and local 3D contrast
-                float z_um = static_cast<float>(vz) * volume.pitch_um().z;
-                float expected_attenuation = 35.0f * std::exp(-z_um / 250.0f) + 15.0f;
-                float signal_excess = db - expected_attenuation;
-
-                // Feature response 1: High scattering cellular density (e.g. basaloid aggregates)
-                float f_cellular = 1.0f / (1.0f + std::exp(-0.15f * (signal_excess - 12.0f)));
-
-                // Feature response 2: Depth prior (most malignant Mohs lesions are in upper 1.2 mm dermis)
-                float f_depth = (z_um > 20.0f && z_um < 1200.0f) ? 1.0f : 0.2f;
-
-                // Combined probability logit
-                float prob = std::clamp(f_cellular * f_depth, 0.0f, 1.0f);
-
-                // Classification logic based on response patterns
                 TissueClass cls = TissueClass::NORMAL_TISSUE;
-                if (prob >= config_.probability_threshold) {
+                if (prob >= thresh) {
                     if (signal_excess > 28.0f) {
                         cls = TissueClass::TARGET_PATHOLOGY;
                     } else if (signal_excess > 16.0f) {
@@ -349,15 +388,27 @@ void TensorRTInferenceEngine::infer_patch_neural(
                         cls = TissueClass::SUPERFICIAL_PATHOLOGY;
                     }
                 } else if (signal_excess > 8.0f && z_um < 150.0f) {
-                    // Benign adnexal structure or inflammation mimic
                     cls = TissueClass::BENIGN_INFLAMMATION;
                 }
 
-                patch_probs[patch_idx] = prob;
-                patch_classes[patch_idx] = cls;
+                out_probs[patch_idx] = prob;
+                out_classes[patch_idx] = cls;
             }
         }
     }
+}
+
+void TensorRTInferenceEngine::infer_patch_neural(
+    const Reconstruction::SVOVolume& volume,
+    uint32_t origin_x, uint32_t origin_y, uint32_t origin_z,
+    std::vector<float>& patch_probs,
+    std::vector<TissueClass>& patch_classes
+) {
+    const size_t patch_voxels =
+        static_cast<size_t>(config_.window_size_x) * config_.window_size_y * config_.window_size_z;
+    patch_probs.resize(patch_voxels);
+    patch_classes.resize(patch_voxels);
+    infer_patch_into_buffers(volume, origin_x, origin_y, origin_z, patch_probs.data(), patch_classes.data());
 }
 
 bool TensorRTInferenceEngine::segment_volume(
@@ -365,21 +416,33 @@ bool TensorRTInferenceEngine::segment_volume(
     VoxelProbabilityMap& out_map
 ) {
     const auto t_start = std::chrono::high_resolution_clock::now();
-
     const auto p = volume.pitch_um();
-    blender_->initialize(volume.width(), volume.height(), volume.depth(), Vec3f{p.x, p.y, p.z});
-    const auto origins = blender_->calculate_patch_origins();
 
-    std::vector<float> patch_probs;
-    std::vector<TissueClass> patch_classes;
+    // Direct zero-copy single-brick path for 64^3 dirty-slab closed-loop inference (zero blender bounce)
+    if (volume.width() == config_.window_size_x &&
+        volume.height() == config_.window_size_y &&
+        volume.depth() == config_.window_size_z) {
+        out_map.reset_dimensions(volume.width(), volume.height(), volume.depth(), Vec3f{p.x, p.y, p.z});
+        infer_patch_into_buffers(volume, 0, 0, 0, out_map.probabilities(), out_map.classifications());
+    } else {
+        blender_->initialize(volume.width(), volume.height(), volume.depth(), Vec3f{p.x, p.y, p.z});
+        const auto origins = blender_->calculate_patch_origins();
 
-    for (const auto& org : origins) {
-        infer_patch_neural(volume, org.x, org.y, org.z, patch_probs, patch_classes);
-        blender_->accumulate_patch(org.x, org.y, org.z, patch_probs.data(), patch_classes.data());
-    }
+        const size_t patch_voxels =
+            static_cast<size_t>(config_.window_size_x) * config_.window_size_y * config_.window_size_z;
+        if (scratch_probs_.size() != patch_voxels) {
+            scratch_probs_.resize(patch_voxels);
+            scratch_classes_.resize(patch_voxels);
+        }
 
-    if (!blender_->finalize(out_map)) {
-        return false;
+        for (const auto& org : origins) {
+            infer_patch_into_buffers(volume, org.x, org.y, org.z, scratch_probs_.data(), scratch_classes_.data());
+            blender_->accumulate_patch(org.x, org.y, org.z, scratch_probs_.data(), scratch_classes_.data());
+        }
+
+        if (!blender_->finalize(out_map)) {
+            return false;
+        }
     }
 
     const auto t_end = std::chrono::high_resolution_clock::now();

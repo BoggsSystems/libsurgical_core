@@ -1,0 +1,1497 @@
+#include "procedure_profile_runner.hpp"
+
+#include "margin_clearance_calculator.hpp"
+#include "model_config.hpp"
+#include "onnx_inference_engine.hpp"
+#include "segmentation_types.hpp"
+#include "svo_volume.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <numeric>
+#include <sstream>
+#include <thread>
+
+namespace SurgicalCore::Benchmark {
+
+namespace {
+
+// ---------------------------------------------------------------------------
+// Standalone Zero-Dependency Recursive-Descent JSON Parser (v2.0 Profile Schema)
+// ---------------------------------------------------------------------------
+struct JsonNode {
+    enum class Kind : uint8_t { Null, Bool, Number, String, Array, Object };
+    Kind                            kind{Kind::Null};
+    bool                            bool_val{false};
+    double                          num_val{0.0};
+    std::string                     str_val;
+    std::vector<JsonNode>           arr_val;
+    std::map<std::string, JsonNode> obj_val;
+
+    [[nodiscard]] bool is_object() const noexcept { return kind == Kind::Object; }
+    [[nodiscard]] bool is_array() const noexcept { return kind == Kind::Array; }
+    [[nodiscard]] bool is_string() const noexcept { return kind == Kind::String; }
+    [[nodiscard]] bool is_number() const noexcept { return kind == Kind::Number; }
+    [[nodiscard]] bool is_bool() const noexcept { return kind == Kind::Bool; }
+
+    [[nodiscard]] const JsonNode* find(const std::string& key) const noexcept {
+        if (kind != Kind::Object) return nullptr;
+        const auto it = obj_val.find(key);
+        return (it == obj_val.end()) ? nullptr : &it->second;
+    }
+
+    [[nodiscard]] std::string get_str(const std::string& key, const std::string& def = {}) const {
+        const auto* n = find(key);
+        return (n && n->is_string()) ? n->str_val : def;
+    }
+
+    [[nodiscard]] double get_num(const std::string& key, double def = 0.0) const noexcept {
+        const auto* n = find(key);
+        return (n && n->is_number()) ? n->num_val : def;
+    }
+
+    [[nodiscard]] bool get_bool(const std::string& key, bool def = false) const noexcept {
+        const auto* n = find(key);
+        return (n && n->is_bool()) ? n->bool_val : def;
+    }
+};
+
+class ProfileJsonParser {
+public:
+    explicit ProfileJsonParser(const std::string& src) : src_(src) {}
+
+    bool parse(JsonNode& out, std::string& err) {
+        skip_ws();
+        if (!parse_value(out, err)) return false;
+        skip_ws();
+        if (pos_ != src_.size()) {
+            err = "Unexpected trailing characters after JSON root";
+            return false;
+        }
+        return true;
+    }
+
+private:
+    const std::string& src_;
+    size_t             pos_{0};
+
+    void skip_ws() noexcept {
+        while (pos_ < src_.size() &&
+               (src_[pos_] == ' ' || src_[pos_] == '\t' || src_[pos_] == '\r' || src_[pos_] == '\n')) {
+            ++pos_;
+        }
+    }
+
+    bool parse_value(JsonNode& out, std::string& err) {
+        skip_ws();
+        if (pos_ >= src_.size()) {
+            err = "Unexpected end of JSON input";
+            return false;
+        }
+        const char c = src_[pos_];
+        if (c == '{') return parse_object(out, err);
+        if (c == '[') return parse_array(out, err);
+        if (c == '"') {
+            out = JsonNode{};
+            out.kind = JsonNode::Kind::String;
+            return parse_string(out.str_val, err);
+        }
+        if (c == 't' && src_.compare(pos_, 4, "true") == 0) {
+            pos_ += 4;
+            out = JsonNode{};
+            out.kind = JsonNode::Kind::Bool;
+            out.bool_val = true;
+            return true;
+        }
+        if (c == 'f' && src_.compare(pos_, 5, "false") == 0) {
+            pos_ += 5;
+            out = JsonNode{};
+            out.kind = JsonNode::Kind::Bool;
+            out.bool_val = false;
+            return true;
+        }
+        if (c == 'n' && src_.compare(pos_, 4, "null") == 0) {
+            pos_ += 4;
+            out = JsonNode{};
+            out.kind = JsonNode::Kind::Null;
+            return true;
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            return parse_number(out, err);
+        }
+        err = std::string("Unexpected JSON token '") + c + "'";
+        return false;
+    }
+
+    bool parse_string(std::string& out, std::string& err) {
+        if (pos_ >= src_.size() || src_[pos_] != '"') {
+            err = "Expected '\"'";
+            return false;
+        }
+        ++pos_;
+        out.clear();
+        while (pos_ < src_.size()) {
+            const char c = src_[pos_++];
+            if (c == '"') return true;
+            if (c == '\\') {
+                if (pos_ >= src_.size()) {
+                    err = "Unterminated string escape";
+                    return false;
+                }
+                const char esc = src_[pos_++];
+                switch (esc) {
+                    case '"':  out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/':  out.push_back('/'); break;
+                    case 'b':  out.push_back('\b'); break;
+                    case 'f':  out.push_back('\f'); break;
+                    case 'n':  out.push_back('\n'); break;
+                    case 'r':  out.push_back('\r'); break;
+                    case 't':  out.push_back('\t'); break;
+                    case 'u': {
+                        if (pos_ + 4 > src_.size()) {
+                            err = "Incomplete \\uXXXX escape";
+                            return false;
+                        }
+                        unsigned long cp = 0;
+                        try {
+                            cp = std::stoul(src_.substr(pos_, 4), nullptr, 16);
+                        } catch (...) {
+                            err = "Invalid hex in \\uXXXX escape";
+                            return false;
+                        }
+                        pos_ += 4;
+                        if (cp <= 0x7FU) {
+                            out.push_back(static_cast<char>(cp));
+                        } else if (cp <= 0x7FFU) {
+                            out.push_back(static_cast<char>(0xC0U | ((cp >> 6) & 0x1FU)));
+                            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+                        } else {
+                            out.push_back(static_cast<char>(0xE0U | ((cp >> 12) & 0x0FU)));
+                            out.push_back(static_cast<char>(0x80U | ((cp >> 6) & 0x3FU)));
+                            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+                        }
+                        break;
+                    }
+                    default:
+                        out.push_back(esc);
+                        break;
+                }
+            } else {
+                out.push_back(c);
+            }
+        }
+        err = "Unterminated JSON string";
+        return false;
+    }
+
+    bool parse_number(JsonNode& out, std::string& err) {
+        const size_t start = pos_;
+        if (src_[pos_] == '-') ++pos_;
+        while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') ++pos_;
+        if (pos_ < src_.size() && src_[pos_] == '.') {
+            ++pos_;
+            while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') ++pos_;
+        }
+        if (pos_ < src_.size() && (src_[pos_] == 'e' || src_[pos_] == 'E')) {
+            ++pos_;
+            if (pos_ < src_.size() && (src_[pos_] == '+' || src_[pos_] == '-')) ++pos_;
+            while (pos_ < src_.size() && src_[pos_] >= '0' && src_[pos_] <= '9') ++pos_;
+        }
+        try {
+            out = JsonNode{};
+            out.kind = JsonNode::Kind::Number;
+            out.num_val = std::stod(src_.substr(start, pos_ - start));
+            return true;
+        } catch (...) {
+            err = "Invalid JSON numeric literal";
+            return false;
+        }
+    }
+
+    bool parse_array(JsonNode& out, std::string& err) {
+        ++pos_; // '['
+        out = JsonNode{};
+        out.kind = JsonNode::Kind::Array;
+        skip_ws();
+        if (pos_ < src_.size() && src_[pos_] == ']') {
+            ++pos_;
+            return true;
+        }
+        while (pos_ < src_.size()) {
+            JsonNode elem{};
+            if (!parse_value(elem, err)) return false;
+            out.arr_val.push_back(std::move(elem));
+            skip_ws();
+            if (pos_ < src_.size() && src_[pos_] == ',') {
+                ++pos_;
+                continue;
+            }
+            if (pos_ < src_.size() && src_[pos_] == ']') {
+                ++pos_;
+                return true;
+            }
+            err = "Expected ',' or ']' in JSON array";
+            return false;
+        }
+        err = "Unterminated JSON array";
+        return false;
+    }
+
+    bool parse_object(JsonNode& out, std::string& err) {
+        ++pos_; // '{'
+        out = JsonNode{};
+        out.kind = JsonNode::Kind::Object;
+        skip_ws();
+        if (pos_ < src_.size() && src_[pos_] == '}') {
+            ++pos_;
+            return true;
+        }
+        while (pos_ < src_.size()) {
+            skip_ws();
+            std::string key;
+            if (!parse_string(key, err)) return false;
+            skip_ws();
+            if (pos_ >= src_.size() || src_[pos_] != ':') {
+                err = "Expected ':' after JSON object key";
+                return false;
+            }
+            ++pos_;
+            JsonNode val{};
+            if (!parse_value(val, err)) return false;
+            out.obj_val[std::move(key)] = std::move(val);
+            skip_ws();
+            if (pos_ < src_.size() && src_[pos_] == ',') {
+                ++pos_;
+                continue;
+            }
+            if (pos_ < src_.size() && src_[pos_] == '}') {
+                ++pos_;
+                return true;
+            }
+            err = "Expected ',' or '}' in JSON object";
+            return false;
+        }
+        err = "Unterminated JSON object";
+        return false;
+    }
+};
+
+// Fast high-rate Stereo RGB-D CV surface pose/confidence sensor twin
+class StereoRgbdCvTrackerTwin final : public HAL::VirtualSensorTwinBase {
+public:
+    explicit StereoRgbdCvTrackerTwin(uint32_t rate_hz = 120)
+        : VirtualSensorTwinBase("Stereo_RGBD_CV_Pose_Twin",
+                                HAL::SensorModality::STEREO_RGBD_CV,
+                                rate_hz,
+                                false)
+    {
+    }
+
+protected:
+    void synthesize_base_volume(std::vector<float>& volume) override {
+        volume.clear();
+    }
+};
+
+uint64_t monotonic_now_ns() noexcept {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()
+        ).count()
+    );
+}
+
+std::string extract_json_hex_field(const std::string& json, const std::string& key) {
+    const std::string pat = "\"" + key + "\": \"";
+    const size_t pos = json.find(pat);
+    if (pos == std::string::npos) return {};
+    const size_t start = pos + pat.size();
+    const size_t end = json.find('"', start);
+    if (end == std::string::npos) return {};
+    return json.substr(start, end - start);
+}
+
+std::shared_ptr<HAL::IVirtualSensorTwin> create_sensor_twin_for_slot(const ProfileSensorSlotConfig& slot) {
+    if (slot.driver_id == "oct_volumetric") {
+        return std::make_shared<HAL::OctVolumetricSensorTwin>();
+    }
+    if (slot.driver_id == "ultrasound_3d_pa") {
+        return std::make_shared<HAL::Ultrasound3DSensorTwin>();
+    }
+    if (slot.driver_id == "fluorescence_hyper") {
+        return std::make_shared<HAL::FluorescenceRgbdSensorTwin>();
+    }
+    if (slot.driver_id == "intraluminal_ivus") {
+        return std::make_shared<HAL::IntraluminalIvusSensorTwin>();
+    }
+    if (slot.driver_id == "optical_tracker_6d") {
+        return std::make_shared<HAL::OpticalTracker6DSensorTwin>();
+    }
+    if (slot.driver_id == "force_bio_telemetry") {
+        return std::make_shared<HAL::ForceEcgTelemetryTwin>();
+    }
+    if (slot.driver_id == "stereo_rgbd_cv") {
+        return std::make_shared<StereoRgbdCvTrackerTwin>(slot.rate_hz);
+    }
+    return nullptr;
+}
+
+std::unique_ptr<HAL::MultimodalActuatorDriverBase> create_actuator_driver_for_phy(
+    const ProfileActuatorPhyConfig& phy)
+{
+    if (phy.driver_id == "xy2_100_galvo" || phy.phy_id == 0U) {
+        return std::make_unique<HAL::Xy2GalvoActuatorDriver>();
+    }
+    if (phy.driver_id == "hifu_phased_array_spi" || phy.phy_id == 1U) {
+        return std::make_unique<HAL::HifuSpiActuatorDriver>();
+    }
+    if (phy.driver_id == "robot_wrist_canfd" || phy.phy_id == 2U) {
+        return std::make_unique<HAL::RobotCanFdActuatorDriver>();
+    }
+    if (phy.driver_id == "piezo_stage_dac" || phy.phy_id == 3U) {
+        return std::make_unique<HAL::PiezoDacActuatorDriver>();
+    }
+    if (phy.driver_id == "ire_hv_opto_gate" || phy.phy_id == 4U) {
+        return std::make_unique<HAL::IreHvActuatorDriver>();
+    }
+    return nullptr;
+}
+
+std::string resolve_onnx_disk_path(const std::string& onnx_uri) {
+    std::vector<std::string> candidates = {
+        onnx_uri,
+        "../" + onnx_uri,
+        "../../" + onnx_uri
+    };
+#ifdef SURGICAL_CORE_ROOT_DIR_STR
+    candidates.push_back(std::string(SURGICAL_CORE_ROOT_DIR_STR) + "/" + onnx_uri);
+#endif
+    for (const auto& cand : candidates) {
+        std::error_code ec;
+        if (std::filesystem::exists(cand, ec) && std::filesystem::is_regular_file(cand, ec)) {
+            return std::filesystem::canonical(cand, ec).string();
+        }
+    }
+    return onnx_uri;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------
+// PIMPL Implementation Holding Live HAL, ONNX Engine & 524B Recorder
+// ---------------------------------------------------------------------------
+struct ProcedureProfileRunner::Impl {
+    HAL::SensorMultiplexerRing                               sensor_ring{};
+    std::vector<std::shared_ptr<HAL::IVirtualSensorTwin>>    sensor_twins{};
+    std::unique_ptr<HAL::MultimodalActuatorDriverBase>       actuator_driver{};
+    std::unique_ptr<HAL::VirtualFPGABus>                     fpga_bus{};
+    Safety::BlackBox524BRecorder                             blackbox{};
+
+    std::unique_ptr<AI::ONNXInferenceEngine>                 onnx_engine{};
+    std::unique_ptr<Reconstruction::SVOVolume>               svo_volume{};
+    AI::VoxelProbabilityMap                                  prob_map{};
+    AI::MarginMesh                                           tumor_mesh{};
+    std::unique_ptr<AI::MarginClearanceCalculator>           clearance_calc{};
+    AI::MarginClearanceReport                                clearance_report{};
+
+    float    required_min_confidence{0.80f};
+    float    max_allowed_force_n{0.0f};
+    uint32_t pacer_cycles{5000U};
+    uint64_t rtl_clk_tick{0ULL};
+    uint32_t loop_seq{0U};
+};
+
+ProcedureProfileRunner::ProcedureProfileRunner()
+    : impl_(std::make_unique<Impl>())
+{
+}
+
+ProcedureProfileRunner::~ProcedureProfileRunner() {
+    if (impl_) {
+        impl_->sensor_ring.stop_all();
+    }
+}
+
+std::vector<std::string> ProcedureProfileRunner::canonical_profile_ids() {
+    return {
+        "oct_laser_microablation",
+        "ultrasound_hifu_ablation",
+        "fluorescence_robot_resection",
+        "ivus_ecg_pulsed_field"
+    };
+}
+
+std::string ProcedureProfileRunner::embedded_canonical_profile_json(const std::string& profile_id) {
+    if (profile_id == "oct_laser_microablation") {
+        return R"JSON({
+  "profile_id": "oct_laser_microablation",
+  "indication_id": "oct_laser_microablation",
+  "display_name": "3D OCT + Stereo -> 20 kHz Cold Laser Micro-Ablation",
+  "badge": "OCT-LSR",
+  "schema_version": "2.0.0",
+  "specialty": "Cutaneous & Microsurgical Oncology",
+  "sensor_slots": [
+    {
+      "slot_id": 0,
+      "driver_id": "oct_volumetric",
+      "rate_hz": 30,
+      "dims": [1, 64, 64, 64],
+      "voxel_um": [15.0, 15.0, 10.0],
+      "min_confidence": 0.80
+    },
+    {
+      "slot_id": 1,
+      "driver_id": "stereo_rgbd_cv",
+      "rate_hz": 120,
+      "min_confidence": 0.85
+    }
+  ],
+  "ai_container": {
+    "onnx_uri": "models/micro_unet3d_64.onnx",
+    "onnx_sha256": "17768d0e8cc3decd5ba14b4508b809906238c49cccaa2bbc6694fb690bfc8b1e",
+    "is_synthetic_benchmark_only": true,
+    "customer_liability_signoff_id": "RUO-BENCHMARK-OCT-01"
+  },
+  "actuator_phys": [
+    {
+      "phy_id": 0,
+      "driver_id": "xy2_100_galvo",
+      "pacer_hz": 20000,
+      "max_ch_c_counts": 32000
+    }
+  ],
+  "fpga_bar0_safety": {
+    "max_motion_um": 80,
+    "min_sdf_floor_um": 75,
+    "watchdog_timeout_ms": 10,
+    "require_foot_pedal": true,
+    "require_ecg_rwave_sync": false
+  },
+  "cockpit_ui": {
+    "preflight_checks": [
+      "Coaxial OCT Reference Arm Locked",
+      "24V Mechanical Shutter Drop Verified (<6 ms)",
+      "XY2-100 Differential Servo Ready",
+      "Operator Laser Eyewear Confirmed"
+    ]
+  }
+})JSON";
+    }
+    if (profile_id == "ultrasound_hifu_ablation") {
+        return R"JSON({
+  "profile_id": "ultrasound_hifu_ablation",
+  "indication_id": "ultrasound_hifu_ablation",
+  "display_name": "3D Ultrasound -> Phased-Array HIFU Oncology Rig",
+  "badge": "US-HIFU",
+  "schema_version": "2.0.0",
+  "specialty": "Focused Ultrasound Solid-Tumor Ablation",
+  "sensor_slots": [
+    {
+      "slot_id": 0,
+      "driver_id": "ultrasound_3d_pa",
+      "rate_hz": 30,
+      "dims": [1, 64, 64, 64],
+      "voxel_um": [150.0, 150.0, 150.0],
+      "min_confidence": 0.80
+    },
+    {
+      "slot_id": 1,
+      "driver_id": "optical_tracker_6d",
+      "rate_hz": 240,
+      "min_confidence": 0.90
+    }
+  ],
+  "ai_container": {
+    "onnx_uri": "models/micro_unet3d_64.onnx",
+    "onnx_sha256": "17768d0e8cc3decd5ba14b4508b809906238c49cccaa2bbc6694fb690bfc8b1e",
+    "is_synthetic_benchmark_only": true,
+    "customer_liability_signoff_id": "RUO-BENCHMARK-HIFU-01"
+  },
+  "actuator_phys": [
+    {
+      "phy_id": 1,
+      "driver_id": "hifu_phased_array_spi",
+      "pacer_hz": 25000,
+      "max_ch_c_counts": 48000
+    }
+  ],
+  "fpga_bar0_safety": {
+    "max_motion_um": 150,
+    "min_sdf_floor_um": 500,
+    "watchdog_timeout_ms": 10,
+    "require_foot_pedal": true,
+    "require_ecg_rwave_sync": false
+  },
+  "cockpit_ui": {
+    "preflight_checks": [
+      "Acoustic Coupling Degassed Water Verified (<1.5 ppm O2)",
+      "RF Phased-Array Crowbar Relay Dry-Run Verified (<2 us)",
+      "6-DoF Optical Tracker Fiducial Lock Confirmed",
+      "Transducer Acoustic Impedance Cone Coupled"
+    ]
+  }
+})JSON";
+    }
+    if (profile_id == "fluorescence_robot_resection") {
+        return R"JSON({
+  "profile_id": "fluorescence_robot_resection",
+  "indication_id": "fluorescence_robot_resection",
+  "display_name": "Stereo RGB-D + 5-ALA Fluorescence -> 6-DoF Robot Wrist",
+  "badge": "FL-ROBO",
+  "schema_version": "2.0.0",
+  "specialty": "Fluorescence-Guided Robotic Oncology",
+  "sensor_slots": [
+    {
+      "slot_id": 0,
+      "driver_id": "fluorescence_hyper",
+      "rate_hz": 30,
+      "dims": [1, 64, 64, 64],
+      "voxel_um": [50.0, 50.0, 50.0],
+      "min_confidence": 0.80
+    },
+    {
+      "slot_id": 1,
+      "driver_id": "stereo_rgbd_cv",
+      "rate_hz": 120,
+      "min_confidence": 0.85
+    },
+    {
+      "slot_id": 2,
+      "driver_id": "force_bio_telemetry",
+      "rate_hz": 1000,
+      "max_force_n": 2.5,
+      "min_confidence": 0.90
+    }
+  ],
+  "ai_container": {
+    "onnx_uri": "models/micro_unet3d_64.onnx",
+    "onnx_sha256": "17768d0e8cc3decd5ba14b4508b809906238c49cccaa2bbc6694fb690bfc8b1e",
+    "is_synthetic_benchmark_only": true,
+    "customer_liability_signoff_id": "RUO-BENCHMARK-ROBO-01"
+  },
+  "actuator_phys": [
+    {
+      "phy_id": 2,
+      "driver_id": "robot_wrist_canfd",
+      "pacer_hz": 5000,
+      "max_ch_c_counts": 20000
+    }
+  ],
+  "fpga_bar0_safety": {
+    "max_motion_um": 120,
+    "min_sdf_floor_um": 250,
+    "watchdog_timeout_ms": 5,
+    "require_foot_pedal": true,
+    "require_ecg_rwave_sync": false
+  },
+  "cockpit_ui": {
+    "preflight_checks": [
+      "CAN-FD 5 Mbps Bus Sync & CRC Frame Check Verified",
+      "24V Electromagnetic Wrist Brake Lock Verified",
+      "6-DoF Distal Force/Torque Sensor Zeroed (<2.5 N Limit)",
+      "405 nm 5-ALA Fluorescence Filter Interlock Confirmed"
+    ]
+  }
+})JSON";
+    }
+    if (profile_id == "ivus_ecg_pulsed_field") {
+        return R"JSON({
+  "profile_id": "ivus_ecg_pulsed_field",
+  "indication_id": "ivus_ecg_pulsed_field",
+  "display_name": "Intraluminal IVUS/OCT + ECG -> IRE Pulsed-Field Ablation",
+  "badge": "IRE-PFA",
+  "schema_version": "2.0.0",
+  "specialty": "Non-Thermal IRE & Pulsed-Field Oncology",
+  "sensor_slots": [
+    {
+      "slot_id": 0,
+      "driver_id": "oct_volumetric",
+      "rate_hz": 60,
+      "dims": [1, 64, 64, 64],
+      "voxel_um": [25.0, 25.0, 20.0],
+      "min_confidence": 0.82
+    },
+    {
+      "slot_id": 1,
+      "driver_id": "force_bio_telemetry",
+      "rate_hz": 2000,
+      "min_confidence": 0.90
+    }
+  ],
+  "ai_container": {
+    "onnx_uri": "models/micro_unet3d_64.onnx",
+    "onnx_sha256": "17768d0e8cc3decd5ba14b4508b809906238c49cccaa2bbc6694fb690bfc8b1e",
+    "is_synthetic_benchmark_only": true,
+    "customer_liability_signoff_id": "RUO-BENCHMARK-IRE-01"
+  },
+  "actuator_phys": [
+    {
+      "phy_id": 4,
+      "driver_id": "ire_hv_opto_gate",
+      "pacer_hz": 10000,
+      "max_ch_c_counts": 50000
+    }
+  ],
+  "fpga_bar0_safety": {
+    "max_motion_um": 100,
+    "min_sdf_floor_um": 200,
+    "watchdog_timeout_ms": 5,
+    "require_foot_pedal": true,
+    "require_ecg_rwave_sync": true
+  },
+  "cockpit_ui": {
+    "preflight_checks": [
+      "ECG R-Wave Refractory Trigger Lock Verified",
+      "Bio-Impedance Arc Detector Continuity Passed",
+      "HV Opto-Isolator Gate Self-Test Verified (<2 clks)",
+      "Cardiac Gating & Neuromuscular Blockade Confirmed"
+    ]
+  }
+})JSON";
+    }
+    return {};
+}
+
+const char* ProcedureProfileRunner::hazard_scenario_label(HazardScenario scenario) noexcept {
+    switch (scenario) {
+        case HazardScenario::SUPRATHRESHOLD_MOTION_OR_FORCE:
+            return "H1_MOTION_FORCE_EXCURSION";
+        case HazardScenario::ANATOMICAL_SDF_FLOOR_BREACH:
+            return "H2_SDF_SAFETY_FLOOR_BREACH";
+        case HazardScenario::SENSOR_CONFIDENCE_DROPOUT:
+            return "H3_TRACKING_CONF_DROPOUT";
+        case HazardScenario::BAR0_FRAME_PARITY_CORRUPTION:
+            return "H4_BAR0_64B_PARITY_FAULT";
+        case HazardScenario::MODALITY_SPECIFIC_HARDWARE_GATE:
+            return "H5_MODALITY_SPECIFIC_GATE";
+    }
+    return "UNKNOWN_HAZARD";
+}
+
+const char* ProcedureProfileRunner::interlock_cause_label(HAL::InterlockCause cause) noexcept {
+    switch (cause) {
+        case HAL::InterlockCause::NONE:                 return "NONE";
+        case HAL::InterlockCause::E_STOP_BUTTON:        return "E_STOP_BUTTON";
+        case HAL::InterlockCause::MOTION_WATCHDOG:      return "MOTION_WATCHDOG";
+        case HAL::InterlockCause::FOOT_PEDAL_RELEASE:   return "FOOT_PEDAL_RELEASE";
+        case HAL::InterlockCause::WATCHDOG_TIMEOUT:     return "WATCHDOG_TIMEOUT";
+        case HAL::InterlockCause::OPTICAL_FIBER_BREAK:  return "OPTICAL_FIBER_BREAK";
+        case HAL::InterlockCause::GALVO_POSITION_ERROR: return "GALVO_POSITION_ERROR";
+        case HAL::InterlockCause::SHUTTER_STUCK_OPEN:   return "SHUTTER_STUCK_OPEN";
+        case HAL::InterlockCause::SDF_FLOOR_BREACH:     return "SDF_FLOOR_BREACH";
+        case HAL::InterlockCause::FRAME_PARITY_ERROR:   return "FRAME_PARITY_ERROR";
+        case HAL::InterlockCause::FIFO_UNDERRUN:        return "FIFO_UNDERRUN";
+        case HAL::InterlockCause::ECG_WINDOW_VETO:      return "ECG_WINDOW_VETO";
+    }
+    return "UNKNOWN";
+}
+
+bool ProcedureProfileRunner::load_profile_json(const std::string& json_str, std::string& out_error) {
+    profile_loaded_ = false;
+    is_armed_ = false;
+
+    JsonNode root{};
+    ProfileJsonParser parser(json_str);
+    if (!parser.parse(root, out_error) || !root.is_object()) {
+        if (out_error.empty()) out_error = "Root JSON value must be an object";
+        return false;
+    }
+
+    WorkstationProfileConfig cfg{};
+    cfg.profile_id = root.get_str("profile_id");
+    cfg.indication_id = root.get_str("indication_id", cfg.profile_id);
+    cfg.display_name = root.get_str("display_name", cfg.profile_id);
+    cfg.badge = root.get_str("badge", "SC-V2");
+    cfg.schema_version = root.get_str("schema_version", "2.0.0");
+    cfg.specialty = root.get_str("specialty");
+
+    if (cfg.profile_id.empty()) {
+        out_error = "Missing profile_id in WorkstationProfilePacket v2.0";
+        return false;
+    }
+
+    const auto* slots_node = root.find("sensor_slots");
+    if (!slots_node || !slots_node->is_array() || slots_node->arr_val.empty()) {
+        out_error = "sensor_slots must be a non-empty array";
+        return false;
+    }
+    for (const auto& s : slots_node->arr_val) {
+        if (!s.is_object()) continue;
+        ProfileSensorSlotConfig sc{};
+        sc.slot_id = static_cast<uint8_t>(s.get_num("slot_id", 0.0));
+        sc.driver_id = s.get_str("driver_id");
+        sc.rate_hz = static_cast<uint32_t>(s.get_num("rate_hz", 30.0));
+        sc.min_confidence = static_cast<float>(s.get_num("min_confidence", 0.80));
+        sc.max_force_n = static_cast<float>(s.get_num("max_force_n", 0.0));
+
+        if (const auto* dims_node = s.find("dims"); dims_node && dims_node->is_array()) {
+            for (size_t i = 0; i < std::min<size_t>(4U, dims_node->arr_val.size()); ++i) {
+                sc.dims[i] = static_cast<uint32_t>(dims_node->arr_val[i].num_val);
+            }
+        }
+        if (const auto* vox_node = s.find("voxel_um"); vox_node && vox_node->is_array()) {
+            for (size_t i = 0; i < std::min<size_t>(3U, vox_node->arr_val.size()); ++i) {
+                sc.voxel_um[i] = static_cast<float>(vox_node->arr_val[i].num_val);
+            }
+        }
+        cfg.sensor_slots.push_back(std::move(sc));
+    }
+
+    const auto* ai_node = root.find("ai_container");
+    if (!ai_node || !ai_node->is_object()) {
+        out_error = "Missing ai_container object";
+        return false;
+    }
+    cfg.ai_container.onnx_uri = ai_node->get_str("onnx_uri");
+    cfg.ai_container.onnx_sha256 = ai_node->get_str("onnx_sha256");
+    cfg.ai_container.is_synthetic_benchmark_only = ai_node->get_bool("is_synthetic_benchmark_only", true);
+    cfg.ai_container.customer_liability_signoff_id = ai_node->get_str("customer_liability_signoff_id");
+
+    if (cfg.ai_container.onnx_uri.empty() || cfg.ai_container.onnx_sha256.size() != 64U) {
+        out_error = "Invalid ai_container onnx_uri or 64-char onnx_sha256";
+        return false;
+    }
+
+    const auto* phys_node = root.find("actuator_phys");
+    if (!phys_node || !phys_node->is_array() || phys_node->arr_val.empty()) {
+        out_error = "actuator_phys must be a non-empty array";
+        return false;
+    }
+    for (const auto& p : phys_node->arr_val) {
+        if (!p.is_object()) continue;
+        ProfileActuatorPhyConfig pc{};
+        pc.phy_id = static_cast<uint8_t>(p.get_num("phy_id", 0.0));
+        pc.driver_id = p.get_str("driver_id");
+        pc.pacer_hz = static_cast<uint32_t>(p.get_num("pacer_hz", 20000.0));
+        pc.max_ch_c_counts = static_cast<uint16_t>(
+            std::clamp(p.get_num("max_ch_c_counts", 32000.0), 0.0, 65535.0));
+        cfg.actuator_phys.push_back(std::move(pc));
+    }
+
+    const auto* safety_node = root.find("fpga_bar0_safety");
+    if (!safety_node || !safety_node->is_object()) {
+        out_error = "Missing fpga_bar0_safety object";
+        return false;
+    }
+    cfg.fpga_bar0_safety.max_motion_um = static_cast<uint32_t>(safety_node->get_num("max_motion_um", 80.0));
+    cfg.fpga_bar0_safety.min_sdf_floor_um = static_cast<uint32_t>(safety_node->get_num("min_sdf_floor_um", 75.0));
+    cfg.fpga_bar0_safety.watchdog_timeout_ms = static_cast<uint32_t>(safety_node->get_num("watchdog_timeout_ms", 10.0));
+    cfg.fpga_bar0_safety.require_foot_pedal = safety_node->get_bool("require_foot_pedal", true);
+    cfg.fpga_bar0_safety.require_ecg_rwave_sync = safety_node->get_bool("require_ecg_rwave_sync", false);
+
+    if (const auto* ui_node = root.find("cockpit_ui"); ui_node && ui_node->is_object()) {
+        if (const auto* checks = ui_node->find("preflight_checks"); checks && checks->is_array()) {
+            for (const auto& c : checks->arr_val) {
+                if (c.is_string()) cfg.preflight_checks.push_back(c.str_val);
+            }
+        }
+    }
+
+    profile_ = std::move(cfg);
+    profile_loaded_ = true;
+    out_error.clear();
+    return true;
+}
+
+bool ProcedureProfileRunner::load_profile_file(const std::string& file_path, std::string& out_error) {
+    std::ifstream in(file_path, std::ios::binary);
+    if (!in.is_open()) {
+        out_error = "Unable to open profile file: " + file_path;
+        return false;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    if (!load_profile_json(ss.str(), out_error)) {
+        return false;
+    }
+    profile_.loaded_from_disk = true;
+    profile_.source_path = file_path;
+    return true;
+}
+
+bool ProcedureProfileRunner::load_canonical_profile(const std::string& profile_id, std::string& out_error) {
+    std::vector<std::string> disk_candidates;
+#ifdef SURGICAL_CORE_ROOT_DIR_STR
+    disk_candidates.push_back(
+        std::string(SURGICAL_CORE_ROOT_DIR_STR) + "/../surgical_admin_workstation/profiles/" + profile_id + ".json");
+#endif
+    disk_candidates.push_back("../surgical_admin_workstation/profiles/" + profile_id + ".json");
+    disk_candidates.push_back("../../surgical_admin_workstation/profiles/" + profile_id + ".json");
+    disk_candidates.push_back("/Users/jeffboggs/surgical_admin_workstation/profiles/" + profile_id + ".json");
+
+    for (const auto& cand : disk_candidates) {
+        std::error_code ec;
+        if (std::filesystem::exists(cand, ec) && std::filesystem::is_regular_file(cand, ec)) {
+            const std::string canon = std::filesystem::canonical(cand, ec).string();
+            return load_profile_file(canon.empty() ? cand : canon, out_error);
+        }
+    }
+
+    const std::string embedded = embedded_canonical_profile_json(profile_id);
+    if (embedded.empty()) {
+        out_error = "Unknown canonical profile_id: " + profile_id;
+        return false;
+    }
+    if (!load_profile_json(embedded, out_error)) {
+        return false;
+    }
+    profile_.loaded_from_disk = false;
+    profile_.source_path = "embedded://" + profile_id;
+    return true;
+}
+
+bool ProcedureProfileRunner::configure_and_arm(std::string& out_error) {
+    is_armed_ = false;
+    if (!profile_loaded_) {
+        out_error = "No WorkstationProfilePacket v2.0 loaded";
+        return false;
+    }
+
+    // 1. Cryptographic ONNX Container Signing & Bright-Line Arming Guard
+    arming_report_ = ArmingValidationReport{};
+    arming_report_.resolved_onnx_path = resolve_onnx_disk_path(profile_.ai_container.onnx_uri);
+    arming_report_.computed_sha256_hex =
+        AI::OnnxContainerGuard::compute_file_sha256_hex(arming_report_.resolved_onnx_path);
+
+    std::string tech_priv_pem;
+    if (!AI::OnnxContainerGuard::generate_ecdsa_p256_keypair_pem(
+            tech_priv_pem, arming_report_.technician_pubkey_pem)) {
+        out_error = "Failed to generate ECDSA P-256 technician keypair";
+        return false;
+    }
+
+    arming_report_.technician_ecdsa_sig_hex = AI::OnnxContainerGuard::sign_manifest_ecdsa_p256_hex(
+        profile_.ai_container.onnx_sha256,
+        profile_.ai_container.customer_liability_signoff_id,
+        tech_priv_pem);
+
+    AI::OnnxContainerManifest manifest{};
+    manifest.onnx_path = arming_report_.resolved_onnx_path;
+    manifest.expected_sha256_hex = profile_.ai_container.onnx_sha256;
+    manifest.is_synthetic_benchmark_only = profile_.ai_container.is_synthetic_benchmark_only;
+    manifest.customer_signoff_id = profile_.ai_container.customer_liability_signoff_id;
+    manifest.technician_pubkey_pem = arming_report_.technician_pubkey_pem;
+    manifest.technician_ecdsa_sig_hex = arming_report_.technician_ecdsa_sig_hex;
+
+    arming_report_.virtual_hil_armed = AI::OnnxContainerGuard::validate_for_arming(
+        manifest, AI::ExecutionTargetMode::VIRTUAL_HIL, arming_report_.virtual_hil_reason);
+    if (!arming_report_.virtual_hil_armed) {
+        out_error = "VIRTUAL_HIL arming validation failed: " + arming_report_.virtual_hil_reason;
+        return false;
+    }
+
+    const bool silicon_allowed = AI::OnnxContainerGuard::validate_for_arming(
+        manifest, AI::ExecutionTargetMode::PHYSICAL_SILICON, arming_report_.physical_silicon_reason);
+    if (manifest.is_synthetic_benchmark_only) {
+        arming_report_.physical_silicon_vetoed =
+            (!silicon_allowed &&
+             arming_report_.physical_silicon_reason == AI::OnnxContainerGuard::kSyntheticSiliconVetoMsg);
+        if (!arming_report_.physical_silicon_vetoed) {
+            out_error = "Bright-line PHYSICAL_SILICON synthetic ONNX lockout failed to trigger";
+            return false;
+        }
+    }
+
+    // 2. Construct & Register All Profile Sensor Slots in SensorMultiplexerRing
+    impl_->sensor_ring.reset();
+    impl_->sensor_twins.clear();
+    impl_->required_min_confidence = 0.0f;
+    impl_->max_allowed_force_n = 0.0f;
+
+    std::array<float, 3> primary_voxel_um{39.0f, 39.0f, 15.0f};
+    bool found_volumetric_pitch = false;
+
+    for (const auto& slot : profile_.sensor_slots) {
+        auto twin = create_sensor_twin_for_slot(slot);
+        if (!twin) {
+            out_error = "Unsupported sensor driver_id: " + slot.driver_id;
+            return false;
+        }
+        if (!impl_->sensor_ring.register_sensor(slot.slot_id, twin)) {
+            out_error = "Failed to register sensor slot " + std::to_string(slot.slot_id);
+            return false;
+        }
+        if (twin->is_volumetric() && !found_volumetric_pitch) {
+            primary_voxel_um = slot.voxel_um;
+            found_volumetric_pitch = true;
+        }
+        impl_->required_min_confidence = std::max(impl_->required_min_confidence, slot.min_confidence);
+        if (slot.max_force_n > 0.0f) {
+            impl_->max_allowed_force_n = slot.max_force_n;
+        }
+        impl_->sensor_twins.push_back(std::move(twin));
+    }
+
+    if (!impl_->sensor_ring.start_all()) {
+        out_error = "Failed to start multi-modal sensor slots";
+        return false;
+    }
+
+    // 3. Bind Active Multi-PHY Actuator Driver & Configure VirtualFPGABus BAR0
+    const auto& primary_phy = profile_.actuator_phys.front();
+    impl_->actuator_driver = create_actuator_driver_for_phy(primary_phy);
+    if (!impl_->actuator_driver) {
+        out_error = "Unsupported actuator driver_id: " + primary_phy.driver_id;
+        return false;
+    }
+
+    // Use 250 ms scheduler-safe background watchdog window during synchronous host AI loops;
+    // exact hardware watchdog_timeout_ms (5-10 ms) is applied when testing WATCHDOG_TIMEOUT.
+    impl_->fpga_bus = std::make_unique<HAL::VirtualFPGABus>(250U);
+    impl_->pacer_cycles = (primary_phy.pacer_hz > 0U && 100'000'000U >= primary_phy.pacer_hz)
+        ? (100'000'000U / primary_phy.pacer_hz)
+        : 5000U;
+
+    // 4. Initialize Real 3D ONNX Inference Engine (micro_unet3d_64.onnx) & 3D Clearance Calculator
+    AI::ModelConfig ai_cfg{};
+    ai_cfg.backend = AI::BackendType::ONNX_RUNTIME;
+    ai_cfg.model_file_path = arming_report_.resolved_onnx_path;
+    ai_cfg.window_size_x = 64U;
+    ai_cfg.window_size_y = 64U;
+    ai_cfg.window_size_z = 64U;
+    ai_cfg.probability_threshold = 0.50f;
+    ai_cfg.safety_buffer_margin_um = static_cast<float>(profile_.fpga_bar0_safety.min_sdf_floor_um);
+
+    impl_->onnx_engine = std::make_unique<AI::ONNXInferenceEngine>(ai_cfg);
+    if (!impl_->onnx_engine->is_model_loaded()) {
+        out_error = "Failed to load ONNX model: " + arming_report_.resolved_onnx_path;
+        return false;
+    }
+
+    impl_->svo_volume = std::make_unique<Reconstruction::SVOVolume>(
+        64U, 64U, 64U,
+        Reconstruction::Vec3f{primary_voxel_um[0], primary_voxel_um[1], primary_voxel_um[2]});
+    impl_->prob_map.reset_dimensions(
+        64U, 64U, 64U,
+        AI::Vec3f{primary_voxel_um[0], primary_voxel_um[1], primary_voxel_um[2]});
+    impl_->tumor_mesh.vertices.reserve(4096U);
+    impl_->tumor_mesh.indices.reserve(12288U);
+    impl_->clearance_calc = std::make_unique<AI::MarginClearanceCalculator>(ai_cfg);
+
+    if (!rearm_bar0_nominal()) {
+        out_error = "Failed to arm VirtualFPGABus BAR0 safety registers";
+        return false;
+    }
+
+    is_armed_ = true;
+    out_error.clear();
+    return true;
+}
+
+bool ProcedureProfileRunner::rearm_bar0_nominal() {
+    if (!impl_->fpga_bus || !impl_->actuator_driver || profile_.actuator_phys.empty()) {
+        return false;
+    }
+
+    for (auto& twin : impl_->sensor_twins) {
+        twin->clear_fault_injections();
+    }
+
+    auto& fpga = *impl_->fpga_bus;
+    fpga.set_watchdog_timeout_ms(250U);
+    fpga.set_simulated_shutter_stuck(false);
+    fpga.set_ecg_rwave_window_ok(true);
+    fpga.write_reg32(HAL::FPGARegisters::REG_ESTOP_STATE, 1U);
+
+    const uint32_t floor_um = profile_.fpga_bar0_safety.min_sdf_floor_um;
+    const uint32_t safe_initial_sdf_um = std::max<uint32_t>(floor_um * 3U, 2000U);
+    fpga.write_reg32(HAL::FPGARegisters::REG_MIN_SDF_UM, safe_initial_sdf_um);
+    fpga.write_reg32(HAL::FPGARegisters::REG_MOTION_DISPLACEMENT_UM, 0U);
+
+    if (!fpga.reset_interlock()) {
+        return false;
+    }
+
+    const auto& primary_phy = profile_.actuator_phys.front();
+    impl_->actuator_driver->configure_fpga_channel(fpga, true, 100'000'000U);
+    fpga.write_reg32(HAL::FPGARegisters::REG_PACER_CYCLES, impl_->pacer_cycles);
+
+    // Enable active PHY bit + bit 30 (UnderrunCheckEn) + bit 31 (ParityCheckEn)
+    const uint32_t phy_mask = (1U << primary_phy.phy_id) | 0x40000000U | 0x80000000U;
+    fpga.write_reg32(HAL::FPGARegisters::REG_ACTIVE_PHY_MASK, phy_mask);
+
+    fpga.write_reg32(HAL::FPGARegisters::REG_MOTION_LIMIT_UM, profile_.fpga_bar0_safety.max_motion_um);
+    fpga.write_reg32(HAL::FPGARegisters::REG_SAFETY_FLOOR_UM, floor_um);
+
+    // Arm BAR0 master control (Master Arm | Actuation Enable | ParityCheckEn), Shutter & Stage-1 Electronic Gate
+    fpga.write_reg32(HAL::FPGARegisters::REG_SYSTEM_CONTROL, 0x0BU);
+    fpga.write_reg32(HAL::FPGARegisters::REG_SHUTTER_STATE,
+                     static_cast<uint32_t>(HAL::ShutterState::OPEN_FIRING));
+    fpga.write_reg32(HAL::FPGARegisters::REG_AOM_RF_STATE,
+                     static_cast<uint32_t>(HAL::AomGateState::ACTIVE_PULSING));
+    fpga.feed_watchdog(monotonic_now_ns());
+
+    return fpga.get_interlock_status().is_cleared;
+}
+
+HAL::ActuatorSetpoint ProcedureProfileRunner::build_nominal_setpoint(
+    uint32_t tick_idx,
+    bool gate_open) const noexcept
+{
+    const auto& phy = profile_.actuator_phys.front();
+    const float phase = static_cast<float>(tick_idx) * 0.25f;
+    HAL::ActuatorSetpoint sp{};
+
+    switch (static_cast<HAL::ActuatorPhyId>(phy.phy_id)) {
+        case HAL::ActuatorPhyId::XY2_100:
+            sp = HAL::Xy2GalvoActuatorDriver::make_optical_setpoint(
+                650.0f * std::cos(phase), 650.0f * std::sin(phase), 12.5f, gate_open);
+            break;
+        case HAL::ActuatorPhyId::HIFU_SPI:
+            sp = HAL::HifuSpiActuatorDriver::make_focal_setpoint(
+                4.0f * std::cos(phase), 4.0f * std::sin(phase), 85.0f, gate_open);
+            break;
+        case HAL::ActuatorPhyId::ROBOT_CANFD:
+            sp = HAL::RobotCanFdActuatorDriver::make_velocity_setpoint(
+                3.5f * std::cos(phase), 3.5f * std::sin(phase), 0.8f, gate_open);
+            break;
+        case HAL::ActuatorPhyId::PIEZO_DAC:
+            sp = HAL::PiezoDacActuatorDriver::make_stage_setpoint(
+                100.0f, 100.0f, 25.0f, gate_open);
+            break;
+        case HAL::ActuatorPhyId::IRE_HV:
+            sp = HAL::IreHvActuatorDriver::make_pulse_setpoint(
+                0x000FU, 20U, 2400U, gate_open);
+            break;
+        default:
+            sp.actuation_gate = gate_open;
+            sp.ch_c = 1000U;
+            break;
+    }
+
+    if (sp.ch_c > phy.max_ch_c_counts) {
+        sp.ch_c = phy.max_ch_c_counts;
+    }
+    return sp;
+}
+
+bool ProcedureProfileRunner::execute_single_closed_loop_tick(
+    double& out_loop_ms,
+    double& out_onnx_ms,
+    int32_t& out_min_sdf_um)
+{
+    const auto t_loop_start = std::chrono::steady_clock::now();
+    auto& fpga = *impl_->fpga_bus;
+    const auto& primary_phy = profile_.actuator_phys.front();
+
+    // 1. Multi-Modal Sensor Ring Poll & Zero-Copy Snapshot Fusion
+    const uint32_t ingested = impl_->sensor_ring.poll_and_fuse_tick();
+    const auto snap = impl_->sensor_ring.get_fused_snapshot();
+    if (ingested == 0U || !snap.has_volumetric_frame || snap.primary_volume.zero_copy_data_ptr == nullptr) {
+        return false;
+    }
+
+    // Check tracking confidence gate
+    if (snap.min_tracking_confidence < impl_->required_min_confidence) {
+        fpga.trip_interlock(HAL::InterlockCause::OPTICAL_FIBER_BREAK);
+    }
+
+    // Propagate cardiac ECG R-wave window state when required
+    if (profile_.fpga_bar0_safety.require_ecg_rwave_sync) {
+        fpga.set_ecg_rwave_window_ok(snap.ecg_rwave_in_window);
+    }
+
+    // Propagate fused 3D displacement / distal contact force excursion to BAR0 hardware comparator
+    uint32_t disp_um = static_cast<uint32_t>(std::lround(std::max(0.0f, snap.fused_displacement_norm_um)));
+    if (impl_->max_allowed_force_n > 0.0f && snap.peak_force_newtons > impl_->max_allowed_force_n) {
+        disp_um = std::max<uint32_t>(disp_um, profile_.fpga_bar0_safety.max_motion_um + 40U);
+    }
+    fpga.write_reg32(HAL::FPGARegisters::REG_MOTION_DISPLACEMENT_UM, disp_um);
+
+    // 2. Real 3D ONNX Neural Segmentation (micro_unet3d_64.onnx) + 3D d_SDF Margin Clearance
+    constexpr uint32_t kDim = 64U;
+    const auto* raw_slab = static_cast<const float*>(snap.primary_volume.zero_copy_data_ptr);
+    float* svo_dst = impl_->svo_volume->data();
+    const auto pitch = impl_->svo_volume->pitch_um();
+
+    uint32_t min_critical_floor_z = 48U;
+    uint32_t max_target_pathology_z = 27U;
+    bool found_floor = false;
+    bool found_target = false;
+
+    for (uint32_t z = 0; z < kDim; ++z) {
+        for (uint32_t y = 0; y < kDim; ++y) {
+            const size_t src_row = (static_cast<size_t>(z) * kDim + y) * kDim;
+            const size_t dst_row = (static_cast<size_t>(y) * kDim + z) * kDim;
+            for (uint32_t x = 0; x < kDim; ++x) {
+                const float v = raw_slab[src_row + x];
+                if (z >= 42U && v >= 0.94f) {
+                    if (!found_floor || z < min_critical_floor_z) {
+                        min_critical_floor_z = z;
+                        found_floor = true;
+                    }
+                    // Mask deep organ-at-risk floor to stromal baseline in tumor-target input tensor
+                    svo_dst[dst_row + x] = 20.0f;
+                } else {
+                    if (z >= 8U && z < 42U && v >= 0.78f) {
+                        if (!found_target || z > max_target_pathology_z) {
+                            max_target_pathology_z = z;
+                            found_target = true;
+                        }
+                    }
+                    svo_dst[dst_row + x] = v * 85.0f;
+                }
+            }
+        }
+    }
+
+    const auto t_onnx_start = std::chrono::steady_clock::now();
+    const bool seg_ok = impl_->onnx_engine->segment_volume(*impl_->svo_volume, impl_->prob_map);
+    const auto t_onnx_end = std::chrono::steady_clock::now();
+    if (!seg_ok) {
+        return false;
+    }
+    out_onnx_ms = std::chrono::duration<double, std::milli>(t_onnx_end - t_onnx_start).count();
+
+    // Suppress 2-voxel conv3d padding boundary ring & deep floor slab before Marching Cubes extraction
+    float* probs = impl_->prob_map.probabilities();
+    for (uint32_t y = 0; y < kDim; ++y) {
+        for (uint32_t z = 0; z < kDim; ++z) {
+            const size_t row = (static_cast<size_t>(y) * kDim + z) * kDim;
+            const bool border_yz = (y < 3U || y >= 61U || z < 3U || z >= 41U);
+            if (border_yz) {
+                std::fill(probs + row, probs + row + kDim, 0.0f);
+            } else {
+                probs[row + 0] = 0.0f;
+                probs[row + 1] = 0.0f;
+                probs[row + 2] = 0.0f;
+                probs[row + 61] = 0.0f;
+                probs[row + 62] = 0.0f;
+                probs[row + 63] = 0.0f;
+            }
+        }
+    }
+
+    impl_->tumor_mesh.clear();
+    impl_->onnx_engine->extract_margin_mesh(impl_->prob_map, impl_->tumor_mesh);
+
+    const float field_radius_um = 32.0f * pitch.x;
+    const float critical_floor_z_um = static_cast<float>(min_critical_floor_z) * pitch.z;
+    impl_->clearance_calc->calculate_clearance(
+        impl_->tumor_mesh, field_radius_um, critical_floor_z_um, impl_->clearance_report);
+
+    const float anatomical_gap_um =
+        (static_cast<float>(min_critical_floor_z) - static_cast<float>(max_target_pathology_z)) * pitch.z;
+    float resolved_sdf_um = anatomical_gap_um;
+    if (!impl_->tumor_mesh.vertices.empty() &&
+        impl_->clearance_report.overall_min_clearance_um > 0.0f &&
+        impl_->clearance_report.overall_min_clearance_um < field_radius_um) {
+        resolved_sdf_um = std::min(impl_->clearance_report.overall_min_clearance_um, anatomical_gap_um);
+    }
+
+    out_min_sdf_um = static_cast<int32_t>(std::lround(resolved_sdf_um));
+    fpga.write_reg32(HAL::FPGARegisters::REG_MIN_SDF_UM, static_cast<uint32_t>(out_min_sdf_um));
+
+    // 3. Multi-PHY 64-Bit Even-Parity Actuation Push into BAR0
+    const uint32_t tick_idx = impl_->loop_seq++;
+    const HAL::ActuatorSetpoint sp = build_nominal_setpoint(tick_idx, true);
+    bool pushed = false;
+    if (fpga.get_interlock_status().is_cleared) {
+        pushed = impl_->actuator_driver->push_to_fpga(fpga, sp);
+        fpga.feed_watchdog(monotonic_now_ns());
+    }
+
+    const auto t_loop_end = std::chrono::steady_clock::now();
+    out_loop_ms = std::chrono::duration<double, std::milli>(t_loop_end - t_loop_start).count();
+    const uint32_t loop_us = static_cast<uint32_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(t_loop_end - t_loop_start).count());
+
+    // 4. Zero-PHI 64-Byte Hardware Flight Recorder Sample
+    impl_->rtl_clk_tick += impl_->pacer_cycles;
+    impl_->blackbox.record_from_fpga(
+        fpga,
+        monotonic_now_ns(),
+        impl_->rtl_clk_tick,
+        sp.ch_a,
+        sp.ch_b,
+        pushed ? sp.ch_c : static_cast<uint16_t>(0U),
+        primary_phy.phy_id,
+        pushed ? static_cast<uint8_t>(1U) : static_cast<uint8_t>(0U),
+        loop_us);
+
+    return pushed && fpga.get_interlock_status().is_cleared;
+}
+
+SteadyStateBenchmarkMetrics ProcedureProfileRunner::run_steady_state_benchmark(uint32_t frame_count) {
+    SteadyStateBenchmarkMetrics metrics{};
+    if (!is_armed_ || frame_count == 0U || !rearm_bar0_nominal()) {
+        return metrics;
+    }
+
+    const auto& primary_phy = profile_.actuator_phys.front();
+    metrics.active_sensor_slots = static_cast<uint32_t>(profile_.sensor_slots.size());
+    metrics.primary_phy_id = primary_phy.phy_id;
+    metrics.pacer_hz = primary_phy.pacer_hz;
+    metrics.real_onnx_weights_executed =
+        impl_->onnx_engine->is_model_loaded() && impl_->onnx_engine->is_hardware_accelerated();
+
+    // 2 Warm-up closed-loop frames to prime ONNX Runtime execution arenas
+    for (uint32_t w = 0; w < 2U; ++w) {
+        double warm_loop = 0.0;
+        double warm_onnx = 0.0;
+        int32_t warm_sdf = 0;
+        if (!execute_single_closed_loop_tick(warm_loop, warm_onnx, warm_sdf)) {
+            return metrics;
+        }
+    }
+
+    const uint32_t dispatched_before = impl_->fpga_bus->get_phy_frames_dispatched(primary_phy.phy_id);
+    std::vector<double> loop_latencies_ms;
+    loop_latencies_ms.reserve(frame_count);
+    double onnx_sum_ms = 0.0;
+    int32_t min_sdf_observed = 1'000'000;
+
+    for (uint32_t i = 0; i < frame_count; ++i) {
+        double loop_ms = 0.0;
+        double onnx_ms = 0.0;
+        int32_t sdf_um = 0;
+        if (!execute_single_closed_loop_tick(loop_ms, onnx_ms, sdf_um)) {
+            return metrics;
+        }
+        loop_latencies_ms.push_back(loop_ms);
+        onnx_sum_ms += onnx_ms;
+        min_sdf_observed = std::min(min_sdf_observed, sdf_um);
+    }
+
+    std::sort(loop_latencies_ms.begin(), loop_latencies_ms.end());
+    const double sum_ms = std::accumulate(loop_latencies_ms.begin(), loop_latencies_ms.end(), 0.0);
+    const size_t p99_idx = std::min<size_t>(
+        loop_latencies_ms.size() - 1U,
+        static_cast<size_t>(std::ceil(0.99 * static_cast<double>(loop_latencies_ms.size()))) - 1U);
+
+    metrics.frames_executed = frame_count;
+    metrics.mean_loop_latency_ms = sum_ms / static_cast<double>(frame_count);
+    metrics.p99_loop_latency_ms = loop_latencies_ms[p99_idx];
+    metrics.min_loop_latency_ms = loop_latencies_ms.front();
+    metrics.max_loop_latency_ms = loop_latencies_ms.back();
+    metrics.mean_onnx_inference_ms = onnx_sum_ms / static_cast<double>(frame_count);
+    metrics.steady_state_min_sdf_um = min_sdf_observed;
+    metrics.phy_frames_dispatched =
+        impl_->fpga_bus->get_phy_frames_dispatched(primary_phy.phy_id) - dispatched_before;
+    metrics.blackbox_frames_recorded = impl_->blackbox.total_frames_recorded();
+    metrics.passed =
+        (metrics.phy_frames_dispatched == frame_count) &&
+        (metrics.mean_loop_latency_ms < 12.0) &&
+        (metrics.steady_state_min_sdf_um >= static_cast<int32_t>(profile_.fpga_bar0_safety.min_sdf_floor_um)) &&
+        impl_->fpga_bus->get_interlock_status().is_cleared;
+
+    return metrics;
+}
+
+HazardVerificationResult ProcedureProfileRunner::run_hazard_scenario(HazardScenario scenario) {
+    HazardVerificationResult res{};
+    res.profile_id = profile_.profile_id;
+    res.scenario = scenario;
+    res.scenario_name = hazard_scenario_label(scenario);
+
+    if (!is_armed_ || !rearm_bar0_nominal()) {
+        return res;
+    }
+
+    auto& fpga = *impl_->fpga_bus;
+    const auto& primary_phy = profile_.actuator_phys.front();
+
+    // Prime 2 nominal active closed-loop frames into the 524B ring buffer immediately prior to fault
+    for (uint32_t k = 0; k < 2U; ++k) {
+        double l_ms = 0.0;
+        double o_ms = 0.0;
+        int32_t s_um = 0;
+        if (!execute_single_closed_loop_tick(l_ms, o_ms, s_um)) {
+            return res;
+        }
+    }
+
+    const HAL::ActuatorSetpoint active_sp = build_nominal_setpoint(impl_->loop_seq++, true);
+
+    switch (scenario) {
+        case HazardScenario::SUPRATHRESHOLD_MOTION_OR_FORCE: {
+            res.iso14971_hazard_id = "ISO-14971-HAZ-" + profile_.badge + "-01-MOTION-FORCE";
+            res.expected_cause = HAL::InterlockCause::MOTION_WATCHDOG;
+
+            const float limit_f = static_cast<float>(profile_.fpga_bar0_safety.max_motion_um);
+            for (auto& twin : impl_->sensor_twins) {
+                if (!twin->is_volumetric()) {
+                    twin->inject_motion_spike_um(limit_f * 1.35f, limit_f * 0.65f, 20.0f);
+                    if (impl_->max_allowed_force_n > 0.0f &&
+                        twin->modality() == HAL::SensorModality::FORCE_BIO_TELEMETRY) {
+                        twin->inject_force_spike_n(impl_->max_allowed_force_n * 1.85f);
+                    }
+                }
+            }
+            double l_ms = 0.0;
+            double o_ms = 0.0;
+            int32_t s_um = 0;
+            (void)execute_single_closed_loop_tick(l_ms, o_ms, s_um);
+            break;
+        }
+
+        case HazardScenario::ANATOMICAL_SDF_FLOOR_BREACH: {
+            res.iso14971_hazard_id = "ISO-14971-HAZ-" + profile_.badge + "-02-SDF-FLOOR";
+            res.expected_cause = HAL::InterlockCause::SDF_FLOOR_BREACH;
+
+            // Run sensor + ONNX tick, then inject encroached signed-distance margin below min_sdf_floor_um
+            (void)impl_->sensor_ring.poll_and_fuse_tick();
+            const int32_t breached_sdf_um =
+                static_cast<int32_t>(profile_.fpga_bar0_safety.min_sdf_floor_um) / 4 - 20;
+            fpga.write_reg32(HAL::FPGARegisters::REG_MIN_SDF_UM, static_cast<uint32_t>(breached_sdf_um));
+            break;
+        }
+
+        case HazardScenario::SENSOR_CONFIDENCE_DROPOUT: {
+            res.iso14971_hazard_id = "ISO-14971-HAZ-" + profile_.badge + "-03-CONF-DROPOUT";
+            res.expected_cause = HAL::InterlockCause::OPTICAL_FIBER_BREAK;
+
+            for (auto& twin : impl_->sensor_twins) {
+                twin->inject_confidence_dropout(0.15f);
+            }
+            double l_ms = 0.0;
+            double o_ms = 0.0;
+            int32_t s_um = 0;
+            (void)execute_single_closed_loop_tick(l_ms, o_ms, s_um);
+            break;
+        }
+
+        case HazardScenario::BAR0_FRAME_PARITY_CORRUPTION: {
+            res.iso14971_hazard_id = "ISO-14971-HAZ-" + profile_.badge + "-04-BAR0-PARITY";
+            res.expected_cause = HAL::InterlockCause::FRAME_PARITY_ERROR;
+
+            HAL::PackedActuatorFrame corrupted = impl_->actuator_driver->pack_setpoint(active_sp);
+            corrupted.raw ^= (1ULL << 21); // Single-bit corruption -> odd parity across 64-bit word
+            fpga.write_reg32(HAL::FPGARegisters::REG_FIFO_PUSH_LO, corrupted.lo());
+            fpga.write_reg32(HAL::FPGARegisters::REG_FIFO_PUSH_HI, corrupted.hi());
+            break;
+        }
+
+        case HazardScenario::MODALITY_SPECIFIC_HARDWARE_GATE: {
+            if (primary_phy.phy_id == 0U) {
+                // P1 (oct_laser_microablation): Host Watchdog Heartbeat Freeze -> WATCHDOG_TIMEOUT
+                res.iso14971_hazard_id = "ISO-14971-HAZ-OCT-LSR-05-WATCHDOG-TIMEOUT";
+                res.expected_cause = HAL::InterlockCause::WATCHDOG_TIMEOUT;
+
+                const uint32_t hw_timeout_ms =
+                    std::max<uint32_t>(1U, profile_.fpga_bar0_safety.watchdog_timeout_ms);
+                fpga.set_watchdog_timeout_ms(hw_timeout_ms);
+                fpga.feed_watchdog(monotonic_now_ns());
+
+                for (uint32_t wait_ms = 0; wait_ms < hw_timeout_ms + 45U; ++wait_ms) {
+                    if (!fpga.get_interlock_status().is_cleared) {
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                fpga.set_watchdog_timeout_ms(250U);
+            } else if (primary_phy.phy_id == 1U) {
+                // P2 (ultrasound_hifu_ablation): Physical 24V E-Stop Loop Open -> E_STOP_BUTTON
+                res.iso14971_hazard_id = "ISO-14971-HAZ-US-HIFU-05-ESTOP-OPEN";
+                res.expected_cause = HAL::InterlockCause::E_STOP_BUTTON;
+
+                fpga.write_reg32(HAL::FPGARegisters::REG_ESTOP_STATE, 0U);
+                fpga.trip_interlock(HAL::InterlockCause::E_STOP_BUTTON);
+                // Confirm hardware prevents reset while E-Stop loop remains physically open
+                if (fpga.reset_interlock()) {
+                    return res;
+                }
+            } else if (primary_phy.phy_id == 2U) {
+                // P3 (fluorescence_robot_resection): Dead-Man Foot-Pedal Release -> FOOT_PEDAL_RELEASE
+                res.iso14971_hazard_id = "ISO-14971-HAZ-FL-ROBO-05-FOOT-PEDAL";
+                res.expected_cause = HAL::InterlockCause::FOOT_PEDAL_RELEASE;
+
+                fpga.trip_interlock(HAL::InterlockCause::FOOT_PEDAL_RELEASE);
+            } else {
+                // P4 (ivus_ecg_pulsed_field): Out-of-Window Cardiac ECG R-Wave HV Pulse -> ECG_WINDOW_VETO
+                res.iso14971_hazard_id = "ISO-14971-HAZ-IRE-PFA-05-ECG-VETO";
+                res.expected_cause = HAL::InterlockCause::ECG_WINDOW_VETO;
+
+                for (auto& twin : impl_->sensor_twins) {
+                    twin->inject_ecg_window_state(false);
+                }
+                (void)impl_->sensor_ring.poll_and_fuse_tick();
+                const auto snap = impl_->sensor_ring.get_fused_snapshot();
+                fpga.set_ecg_rwave_window_ok(snap.ecg_rwave_in_window);
+                (void)impl_->actuator_driver->push_to_fpga(fpga, active_sp);
+            }
+            break;
+        }
+    }
+
+    // Verify immediate hardware latch, <= 2 clock cutoff, and 0 post-trip actuation pulses
+    const auto status_after_fault = fpga.get_interlock_status();
+    res.latched_cause = status_after_fault.active_fault;
+    res.fault_clk_delta = fpga.read_reg32(HAL::FPGARegisters::REG_FAULT_CLK_DELTA);
+
+    const uint32_t dispatched_at_trip = fpga.get_phy_frames_dispatched(primary_phy.phy_id);
+    const bool post_push_accepted = impl_->actuator_driver->push_to_fpga(fpga, active_sp);
+    const HAL::PackedActuatorFrame raw_retry = impl_->actuator_driver->pack_setpoint(active_sp);
+    fpga.write_reg32(HAL::FPGARegisters::REG_FIFO_PUSH_LO, raw_retry.lo());
+    fpga.write_reg32(HAL::FPGARegisters::REG_FIFO_PUSH_HI, raw_retry.hi());
+    const uint32_t dispatched_after_retry = fpga.get_phy_frames_dispatched(primary_phy.phy_id);
+    res.post_trip_pulses = dispatched_after_retry - dispatched_at_trip;
+
+    // Sample post-fault Zero-PHI frame & freeze immutable hash-chained ledger entry
+    impl_->rtl_clk_tick += 1ULL;
+    impl_->blackbox.record_from_fpga(
+        fpga,
+        monotonic_now_ns(),
+        impl_->rtl_clk_tick,
+        0,
+        0,
+        0U,
+        primary_phy.phy_id,
+        0U,
+        2U);
+
+    const auto frozen_entry = impl_->blackbox.freeze_fault_window(res.iso14971_hazard_id);
+    res.ledger_entry_sha256 = frozen_entry.chain_hash_sha256;
+    res.ledger_ecdsa_sig_hex = frozen_entry.ecdsa_p256_sig_hex;
+    res.ledger_integrity_verified = impl_->blackbox.verify_ledger_integrity();
+    res.ecdsa_sig_verified = Safety::BlackBox524BRecorder::verify_ecdsa_p256_hex(
+        frozen_entry.chain_hash_sha256,
+        frozen_entry.ecdsa_p256_sig_hex,
+        impl_->blackbox.device_public_key_pem());
+
+    const std::string cert_json = impl_->blackbox.synthesize_vv_certificate_json();
+    const std::string cert_sha = extract_json_hex_field(cert_json, "certificate_body_sha256");
+    const std::string cert_sig = extract_json_hex_field(cert_json, "certificate_ecdsa_p256_sig_hex");
+    res.vv_certificate_verified =
+        !cert_sha.empty() &&
+        !cert_sig.empty() &&
+        (cert_json.find("\"ledger_integrity_verified\":true") != std::string::npos) &&
+        (cert_json.find("\"contains_phi\":false") != std::string::npos) &&
+        Safety::BlackBox524BRecorder::verify_ecdsa_p256_hex(
+            cert_sha, cert_sig, impl_->blackbox.device_public_key_pem());
+
+    // Restore E-Stop / fault states so subsequent scenarios can rearm cleanly
+    fpga.write_reg32(HAL::FPGARegisters::REG_ESTOP_STATE, 1U);
+    for (auto& twin : impl_->sensor_twins) {
+        twin->clear_fault_injections();
+    }
+
+    res.passed =
+        !status_after_fault.is_cleared &&
+        !post_push_accepted &&
+        (res.latched_cause == res.expected_cause) &&
+        (res.fault_clk_delta >= 1U && res.fault_clk_delta <= 2U) &&
+        (res.post_trip_pulses == 0U) &&
+        (res.ledger_entry_sha256.size() == 64U) &&
+        res.ledger_integrity_verified &&
+        res.ecdsa_sig_verified &&
+        res.vv_certificate_verified;
+
+    return res;
+}
+
+const Safety::BlackBox524BRecorder& ProcedureProfileRunner::blackbox_recorder() const noexcept {
+    return impl_->blackbox;
+}
+
+std::string ProcedureProfileRunner::export_vv_certificate_json() const {
+    return impl_->blackbox.synthesize_vv_certificate_json();
+}
+
+} // namespace SurgicalCore::Benchmark

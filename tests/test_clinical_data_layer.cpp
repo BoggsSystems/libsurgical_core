@@ -34,7 +34,7 @@ void test_modality_worklist_query() {
     assert(p1.patient_id == "MRN_839201");
     assert(p1.full_name == "Jane Doe");
     assert(p1.gender == "F");
-    assert(p1.anatomical_location == "Right Nasal Ala");
+    assert(p1.anatomical_location == "Target Site A (Primary Margin)");
     assert(p1.scheduled_stage == 2);
 
     const auto& p2 = worklist[1];
@@ -75,7 +75,7 @@ void test_transactional_outbox_export_speed() {
 
     assert(exported);
     assert(!job_id.empty());
-    assert(job_id.rfind("JOB_SM_", 0) == 0);
+    assert(job_id.rfind("JOB_SC_", 0) == 0);
     // Surgical real-time loop requirement: 16.7 MB physical disk write must complete in under 100 ms
     assert(latency_ms < 100.0);
 

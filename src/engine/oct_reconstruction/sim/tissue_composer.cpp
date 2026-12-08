@@ -10,15 +10,16 @@ TissueVolume TissueComposer::generate_phantom(const PhantomRecipe& recipe) {
         recipe.voxel_pitch_um
     );
 
-    // 1. Build normal base layered skin
-    std::unique_ptr<ITissueBuilder> builder = std::make_unique<NormalSkinBuilder>();
+    // 1. Build normal base layered tissue
+    std::unique_ptr<ITissueBuilder> builder =
+        std::make_unique<LayeredTissueBuilder>(recipe.tissue_config);
 
-    // 2. Decorate with adnexal structures if requested
-    if (recipe.include_hair_follicles || recipe.include_sebaceous_glands) {
-        builder = std::make_unique<AdnexalFeatureDecorator>(
+    // 2. Decorate with benign ductal/glandular structures if requested
+    if (recipe.include_tubular_ducts || recipe.include_lobular_glands) {
+        builder = std::make_unique<BenignStructureDecorator>(
             std::move(builder),
-            recipe.include_hair_follicles ? 2 : 0,
-            recipe.include_sebaceous_glands ? 3 : 0
+            recipe.include_tubular_ducts ? 2 : 0,
+            recipe.include_lobular_glands ? 3 : 0
         );
     }
 
@@ -33,17 +34,17 @@ TissueVolume TissueComposer::generate_phantom(const PhantomRecipe& recipe) {
     // 4. Inject malignant lesion
     std::unique_ptr<ITumorGenerator> tumor_gen;
     switch (recipe.tumor_type) {
-        case TumorType::BCC_NODULAR:
-            tumor_gen = std::make_unique<NodularBCCGenerator>();
+        case TumorType::SOLID_NODULAR:
+            tumor_gen = std::make_unique<SolidNodularGenerator>();
             break;
-        case TumorType::BCC_INFILTRATIVE:
-            tumor_gen = std::make_unique<InfiltrativeBCCGenerator>();
+        case TumorType::INFILTRATIVE_STRANDS:
+            tumor_gen = std::make_unique<InfiltrativeStrandGenerator>();
             break;
-        case TumorType::SCC_INVASIVE:
-            tumor_gen = std::make_unique<SCCGenerator>();
+        case TumorType::INVASIVE_NESTS:
+            tumor_gen = std::make_unique<InvasiveNestGenerator>();
             break;
-        case TumorType::MELANOMA_IN_SITU:
-            tumor_gen = std::make_unique<MelanomaInSituGenerator>();
+        case TumorType::SUPERFICIAL_SPREAD:
+            tumor_gen = std::make_unique<SuperficialSpreadGenerator>();
             break;
         case TumorType::NONE:
         default:

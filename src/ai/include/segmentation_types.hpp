@@ -96,6 +96,17 @@ public:
     [[nodiscard]] const TissueClass* classifications() const noexcept { return classifications_.data(); }
     [[nodiscard]] TissueClass* classifications() noexcept { return classifications_.data(); }
 
+    // Reuses underlying heap allocation across rolling 64^3 dirty-brick cycles (zero malloc jitter)
+    void reset_dimensions(uint32_t width, uint32_t height, uint32_t depth, Vec3f pitch = {1.2f, 1.2f, 1.2f}) {
+        width_ = width;
+        height_ = height;
+        depth_ = depth;
+        pitch_um_ = pitch;
+        const size_t total = static_cast<size_t>(width_) * height_ * depth_;
+        probabilities_.resize(total);
+        classifications_.resize(total);
+    }
+
 private:
     uint32_t width_{0};
     uint32_t height_{0};
@@ -115,6 +126,14 @@ struct MarginMesh {
     std::vector<uint32_t> indices;
     float deepest_invasion_depth_um{0.0f};
     float cleared_margin_percentage{100.0f}; // 0.0 to 100.0%
+
+    void clear() noexcept {
+        vertices.clear();
+        indices.clear();
+        bounds = BoundingBox3D{};
+        deepest_invasion_depth_um = 0.0f;
+        cleared_margin_percentage = 100.0f;
+    }
 };
 
 // 12-sector surgical clock margin audit

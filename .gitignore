@@ -1,5 +1,6 @@
-# Build directories
+# Build directories & artifacts
 build/
+build*/
 bin/
 lib/
 *.o
@@ -7,13 +8,23 @@ lib/
 *.dylib
 *.so
 target/
+src/clinical_core/target/
 
-# Simulation outputs & test datasets
+# RTL & simulation outputs / test datasets
 sim_output/
 data/
 Testing/
+*.vvp
+*.vcd
 *.bin
 *.dat
+*.tmp
+*.db
+*.sqlite
+*.sqlite3
+
+# Keep reference ONNX model weights tracked
+!models/micro_unet3d_64.onnx
 
 # Python & Node artifacts
 __pycache__/

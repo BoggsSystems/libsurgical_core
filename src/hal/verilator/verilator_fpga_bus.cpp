@@ -25,6 +25,7 @@ VerilatorFPGABus::VerilatorFPGABus()
     top_->fiber_ok_i = 1;
     top_->foot_pedal_i = 0;
     top_->xy2_status_rx_i = 0;
+    top_->ecg_rwave_ok_i = 1;
 
     step_cycles(10);
     top_->rst_n = 1;
@@ -141,6 +142,7 @@ InterlockStatus VerilatorFPGABus::get_interlock_status() {
     InterlockStatus status{};
     const uint32_t flags = read_reg32(FPGARegisters::REG_STATUS_FLAGS);
     status.is_cleared = (flags & 0x04U) != 0;
+    status.aom_state = static_cast<AomGateState>(read_reg32(FPGARegisters::REG_AOM_RF_STATE));
     status.shutter_state = static_cast<ShutterState>(read_reg32(FPGARegisters::REG_SHUTTER_STATE));
     status.active_fault = static_cast<InterlockCause>(read_reg32(FPGARegisters::REG_INTERLOCK_CAUSE));
     status.queue_pending_commands = get_galvo_queue_depth();
@@ -160,6 +162,13 @@ void VerilatorFPGABus::trip_interlock(InterlockCause cause) {
             break;
         case InterlockCause::FOOT_PEDAL_RELEASE:
             set_foot_pedal(false);
+            break;
+        case InterlockCause::SDF_FLOOR_BREACH:
+            write_reg32(FPGARegisters::REG_SAFETY_FLOOR_UM, 500U);
+            write_reg32(FPGARegisters::REG_MIN_SDF_UM, 100U);
+            break;
+        case InterlockCause::ECG_WINDOW_VETO:
+            set_ecg_rwave_window_ok(false);
             break;
         default:
             write_reg32(FPGARegisters::REG_SYSTEM_CONTROL, 0U);
@@ -194,6 +203,15 @@ void VerilatorFPGABus::set_fiber_ok(bool intact) {
 void VerilatorFPGABus::set_foot_pedal(bool pressed) {
     top_->foot_pedal_i = pressed ? 1 : 0;
     top_->eval();
+}
+
+void VerilatorFPGABus::set_ecg_rwave_window_ok(bool ok) {
+    top_->ecg_rwave_ok_i = ok ? 1 : 0;
+    top_->eval();
+}
+
+bool VerilatorFPGABus::get_ecg_rwave_window_ok() const {
+    return top_->ecg_rwave_ok_i != 0;
 }
 
 bool VerilatorFPGABus::is_laser_gate_active() const noexcept {

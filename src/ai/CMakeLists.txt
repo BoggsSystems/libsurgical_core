@@ -4,6 +4,11 @@ project(SurgicalAI CXX)
 set(AI_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include)
 set(AI_CORE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/core)
 
+if(APPLE AND EXISTS "/opt/homebrew/opt/openssl")
+    list(PREPEND CMAKE_PREFIX_PATH "/opt/homebrew/opt/openssl")
+endif()
+find_package(OpenSSL REQUIRED)
+
 set(AI_SOURCES
     ${AI_CORE_DIR}/cellular_discriminator.cpp
     ${AI_CORE_DIR}/margin_mesh_extractor.cpp
@@ -18,6 +23,7 @@ set(AI_SOURCES
     ${AI_CORE_DIR}/streaming_inference_orchestrator.cpp
     ${AI_CORE_DIR}/streaming_ai_pipeline.cpp
     ${AI_CORE_DIR}/onnx_inference_engine.cpp
+    ${AI_CORE_DIR}/onnx_container_guard.cpp
     ai_factory.cpp
 )
 
@@ -26,6 +32,7 @@ set(AI_HEADERS
     ${AI_INCLUDE_DIR}/model_config.hpp
     ${AI_INCLUDE_DIR}/segmentation_interface.hpp
     ${AI_INCLUDE_DIR}/streaming_ai_pipeline.hpp
+    ${AI_INCLUDE_DIR}/onnx_container_guard.hpp
     ${AI_CORE_DIR}/cellular_discriminator.hpp
     ${AI_CORE_DIR}/margin_mesh_extractor.hpp
     ${AI_CORE_DIR}/depth_profiler.hpp
@@ -46,10 +53,11 @@ target_include_directories(surgical_ai PUBLIC
     ${AI_INCLUDE_DIR}
     ${AI_CORE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_SOURCE_DIR}/src/engine/oct_reconstruction/include
+    ${SURGICAL_CORE_ROOT_DIR}/src/engine/oct_reconstruction/include
 )
 
-target_link_libraries(surgical_ai PUBLIC surgical_reconstruction)
+target_link_libraries(surgical_ai PUBLIC surgical_reconstruction OpenSSL::Crypto)
+target_compile_definitions(surgical_ai PRIVATE SURGICAL_CORE_ROOT_DIR_STR="${SURGICAL_CORE_ROOT_DIR}")
 
 if(OpenMP_CXX_FOUND)
     target_link_libraries(surgical_ai PUBLIC OpenMP::OpenMP_CXX)

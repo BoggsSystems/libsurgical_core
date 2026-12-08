@@ -27,10 +27,32 @@ public:
     InterlockStatus get_interlock_status() override;
     void trip_interlock(InterlockCause cause) override;
     bool reset_interlock() override;
+    void set_simulated_shutter_stuck(bool stuck) override {
+        shutter_stuck_open_.store(stuck, std::memory_order_release);
+    }
+    void set_ecg_rwave_window_ok(bool ok) override {
+        ecg_rwave_ok_.store(ok, std::memory_order_release);
+    }
+    [[nodiscard]] bool get_ecg_rwave_window_ok() const override {
+        return ecg_rwave_ok_.load(std::memory_order_acquire);
+    }
+    bool complete_post_ablation_flush(float flush_duration_s, float ulpa_flow_lpm) override;
 
     // Simulation inspection utilities
     [[nodiscard]] uint32_t get_executed_command_count() const {
         return executed_commands_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] uint32_t get_fifo_frames_pushed() const {
+        return fifo_frames_pushed_.load(std::memory_order_relaxed);
+    }
+    [[nodiscard]] uint32_t get_phy_frames_dispatched(uint8_t phy_id) const {
+        if (phy_id < phy_frames_dispatched_.size()) {
+            return phy_frames_dispatched_[phy_id].load(std::memory_order_relaxed);
+        }
+        return 0;
+    }
+    [[nodiscard]] uint64_t get_last_pushed_frame64() const {
+        return last_pushed_frame64_.load(std::memory_order_acquire);
     }
     void set_watchdog_timeout_ms(uint32_t timeout_ms) {
         watchdog_timeout_ms_.store(timeout_ms, std::memory_order_release);
@@ -44,13 +66,21 @@ private:
     std::atomic<uint64_t> last_heartbeat_time_ns_{0};
     std::atomic<bool> watchdog_active_{false};
     std::atomic<bool> interlock_cleared_{true};
+    std::atomic<AomGateState> aom_state_{AomGateState::BLANKED_SAFE};
     std::atomic<ShutterState> shutter_state_{ShutterState::DROPPED_SAFE};
     std::atomic<InterlockCause> latched_cause_{InterlockCause::NONE};
+    std::atomic<bool> shutter_stuck_open_{false};
+    std::atomic<bool> plume_flush_required_{false};
+    std::atomic<bool> ecg_rwave_ok_{true};
 
-    // Galvo Command FIFO Queue & Crater Depth Telemetry
+    // Galvo / Multi-PHY Command FIFO Queue & Crater Depth Telemetry
     mutable std::mutex queue_mutex_;
     std::queue<GalvoCommand> galvo_queue_;
     std::atomic<uint32_t> executed_commands_{0};
+    std::atomic<uint32_t> pending_fifo_lo_{0};
+    std::atomic<uint32_t> fifo_frames_pushed_{0};
+    std::atomic<uint64_t> last_pushed_frame64_{0};
+    std::array<std::atomic<uint32_t>, 6> phy_frames_dispatched_{};
     std::atomic<uint32_t> crater_depth_um_{0};
     std::atomic<uint32_t> energy_delivered_uj_{0};
     std::atomic<uint32_t> vaporized_voxels_{0};

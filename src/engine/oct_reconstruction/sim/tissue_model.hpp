@@ -8,24 +8,20 @@
 
 namespace SurgicalCore::Simulation {
 
-// Matches SmartMohs.Pathology.HistologyClass from protos/margin_coordinates.fbs
+// Indication-agnostic synthetic tissue & pathology classes for SurgicalCore
 enum class HistologyClass : uint8_t {
-    NORMAL_DERMIS = 0,
-    BCC_NODULAR = 1,
-    BCC_INFILTRATIVE_SCLEROSING = 2,
-    BCC_SUPERFICIAL = 3,
-    SCC_IN_SITU = 4,
-    SCC_INVASIVE = 5,
-    MELANOMA_IN_SITU = 6,
-    BENIGN_INFLAMMATION = 7,
-    ADNEXAL_HAIR_FOLLICLE = 8,
-    ADNEXAL_SEBACEOUS_GLAND = 9,
-    // Anatomical normal layers
-    STRATUM_CORNEUM = 10,
-    VIABLE_EPIDERMIS = 11,
-    DERMAL_EPIDERMAL_JUNCTION = 12,
-    PAPILLARY_DERMIS = 13,
-    RETICULAR_DERMIS = 14
+    NORMAL_STROMA = 0,
+    TARGET_NODULAR = 1,
+    INFILTRATIVE_PATHOLOGY = 2,
+    SUPERFICIAL_PATHOLOGY = 3,
+    INVASIVE_NESTS = 4,
+    BENIGN_INFLAMMATION = 5,
+    BENIGN_GLANDULAR_STRUCTURE = 6,
+    SURFACE_LAYER = 7,
+    SURFACE_EPITHELIUM = 8,
+    BASEMENT_MEMBRANE = 9,
+    SUBSURFACE_STROMA = 10,
+    DEEP_STROMA = 11
 };
 
 struct VoxelSample {
@@ -33,7 +29,7 @@ struct VoxelSample {
     float scattering_coeff_mm{25.0f};       // Scattering coefficient in mm^-1
     float anisotropy_g{0.90f};              // Henyey-Greenstein g factor (0.85 - 0.95)
     float backscatter_efficiency{0.05f};    // Fraction of light backscattered at 180 degrees
-    HistologyClass classification{HistologyClass::NORMAL_DERMIS};
+    HistologyClass classification{HistologyClass::NORMAL_STROMA};
 };
 
 struct Vec3f {
@@ -55,7 +51,7 @@ public:
         scattering_coeff_mm_.assign(total_voxels, 25.0f);
         anisotropy_g_.assign(total_voxels, 0.90f);
         backscatter_efficiency_.assign(total_voxels, 0.05f);
-        classification_.assign(total_voxels, HistologyClass::NORMAL_DERMIS);
+        classification_.assign(total_voxels, HistologyClass::NORMAL_STROMA);
     }
 
     [[nodiscard]] uint32_t width() const noexcept { return width_; }

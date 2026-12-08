@@ -180,10 +180,10 @@ impl TransactionalOutbox {
     }
 
     // Binary On-Disk Serialization Format (Crash Recovery)
-    // [4B Magic 'SMOB'][1B State][4B Retry][4B Stage][4B PatientIdLen][PatientId][4B FhirLen][Fhir][4B DicomLen][Dicom]
+    // [4B Magic 'SCOB'][1B State][4B Retry][4B Stage][4B PatientIdLen][PatientId][4B FhirLen][Fhir][4B DicomLen][Dicom]
     fn write_job_to_disk(path: &Path, job: &OutboxJob) -> std::io::Result<()> {
         let mut f = File::create(path)?;
-        f.write_all(b"SMOB")?;
+        f.write_all(b"SCOB")?;
         f.write_all(&[job.state as u8])?;
         f.write_all(&job.retry_count.to_le_bytes())?;
         f.write_all(&job.stage_index.to_le_bytes())?;
@@ -206,7 +206,7 @@ impl TransactionalOutbox {
         let mut f = File::open(path)?;
         let mut magic = [0u8; 4];
         f.read_exact(&mut magic)?;
-        if &magic != b"SMOB" {
+        if &magic != b"SCOB" {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid magic bytes"));
         }
 

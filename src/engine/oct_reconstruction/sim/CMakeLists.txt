@@ -2,8 +2,8 @@
 project(SurgicalSimulator CXX)
 
 set(SIM_SOURCES
-    presets/dermatology/procedural_skin.cpp
-    presets/dermatology/tumor_generator.cpp
+    procedural_tissue.cpp
+    pathology_generator.cpp
     tissue_composer.cpp
     wave_optics.cpp
     noise_model.cpp
@@ -11,8 +11,8 @@ set(SIM_SOURCES
 
 set(SIM_HEADERS
     tissue_model.hpp
-    presets/dermatology/procedural_skin.hpp
-    presets/dermatology/tumor_generator.hpp
+    procedural_tissue.hpp
+    pathology_generator.hpp
     tissue_composer.hpp
     wave_optics.hpp
     noise_model.hpp
@@ -22,7 +22,6 @@ set(SIM_HEADERS
 add_library(surgical_sim_core STATIC ${SIM_SOURCES} ${SIM_HEADERS})
 target_include_directories(surgical_sim_core PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
-    ${CMAKE_CURRENT_SOURCE_DIR}/presets/dermatology
 )
 
 if(OpenMP_CXX_FOUND)

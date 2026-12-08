@@ -154,7 +154,7 @@ FDAAuditLogger::FDAAuditLogger(
         } else {
             uint64_t inst = g_ledger_instance_counter.fetch_add(1, std::memory_order_relaxed);
             ledger_path_ = std::filesystem::temp_directory_path() /
-                           ("smart_mohs_audit_" + std::to_string(getpid()) + "_" +
+                           ("surgical_core_audit_" + std::to_string(getpid()) + "_" +
                             std::to_string(inst) + ".jsonl");
         }
     }

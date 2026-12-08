@@ -1,4 +1,4 @@
-// Common Mathematical and Coordinate Primitives for Smart Mohs Platform
+// Common Mathematical and Coordinate Primitives for SurgicalCore Platform
 // Namespace: SurgicalCore.Common
 
 namespace SurgicalCore.Common;

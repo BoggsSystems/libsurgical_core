@@ -13,7 +13,7 @@
 
 using namespace SurgicalCore::AI;
 
-// Helper to load or generate a realistic 512x512 B-scan slice with a BCC tumor nest
+// Helper to load or generate a realistic 512x512 B-scan slice with a target tumor nest
 void generate_test_bscan(uint32_t width, uint32_t height, std::vector<float>& bscan_out) {
     bscan_out.assign(static_cast<size_t>(width) * height, 0.0f);
 
@@ -53,7 +53,7 @@ void generate_test_bscan(uint32_t width, uint32_t height, std::vector<float>& bs
 void test_model_loading_and_factory() {
     std::cout << "[Test 1] Testing AIFactory::create_onnx_engine()...\n";
 
-    auto engine = AIFactory::create_onnx_engine("models/mohs_carcinoma_unet.onnx");
+    auto engine = AIFactory::create_onnx_engine("models/swinunetr_margin_v1.onnx");
     assert(engine != nullptr && "AIFactory failed to create ONNX engine!");
 
     auto* onnx_engine = dynamic_cast<ONNXInferenceEngine*>(engine.get());
@@ -69,7 +69,7 @@ void test_model_loading_and_factory() {
 void test_direct_bscan_segmentation() {
     std::cout << "[Test 2] Testing Direct 2D B-Scan Slice Neural Inference (512x512)...\n";
 
-    auto engine = AIFactory::create_onnx_engine("models/mohs_carcinoma_unet.onnx");
+    auto engine = AIFactory::create_onnx_engine("models/swinunetr_margin_v1.onnx");
     auto* onnx_engine = dynamic_cast<ONNXInferenceEngine*>(engine.get());
     assert(onnx_engine != nullptr);
 
@@ -90,7 +90,7 @@ void test_direct_bscan_segmentation() {
     );
     assert(ok && "segment_bscan failed!");
 
-    // Verify tumor probabilities inside tumor lobule vs healthy dermis
+    // Verify tumor probabilities inside tumor lobule vs healthy stroma
     // Center of tumor: (x=340, y=260)
     const size_t tumor_center_idx = 260 * width + 340;
     const float center_prob = tumor_probs[tumor_center_idx];
@@ -100,9 +100,9 @@ void test_direct_bscan_segmentation() {
     const size_t background_idx = 260 * width + 100;
     const float bg_prob = tumor_probs[background_idx];
 
-    std::cout << "  - Infiltrative BCC core prob: " << center_prob
+    std::cout << "  - Infiltrative lesion core prob: " << center_prob
               << " | Histology: " << (is_malignant(center_cls) ? "MALIGNANT" : "BENIGN") << "\n";
-    std::cout << "  - Healthy dermis background prob: " << bg_prob << "\n";
+    std::cout << "  - Healthy stroma background prob: " << bg_prob << "\n";
 
     assert(center_prob > 0.50f && "Tumor core probability is below clinical threshold (0.50)!");
     assert(is_malignant(center_cls) && "Tumor core failed malignant histology classification!");
@@ -114,7 +114,7 @@ void test_direct_bscan_segmentation() {
 void test_volume_segmentation_and_clearance() {
     std::cout << "[Test 3] Testing 3D SVOVolume Segmentation, Marching Cubes & 12-Sector Radar...\n";
 
-    auto engine = AIFactory::create_onnx_engine("models/mohs_carcinoma_unet.onnx");
+    auto engine = AIFactory::create_onnx_engine("models/swinunetr_margin_v1.onnx");
 
     // Construct a multi-slice SVO volume (64 x 64 x 16)
     constexpr uint32_t vw = 64;
@@ -177,7 +177,7 @@ void test_volume_segmentation_and_clearance() {
 void benchmark_line_rate_latency() {
     std::cout << "[Test 4] Benchmarking Line-Rate Inference Latency (100 B-scan Slices)...\n";
 
-    auto engine = AIFactory::create_onnx_engine("models/mohs_carcinoma_unet.onnx");
+    auto engine = AIFactory::create_onnx_engine("models/swinunetr_margin_v1.onnx");
     auto* onnx_engine = dynamic_cast<ONNXInferenceEngine*>(engine.get());
     assert(onnx_engine != nullptr);
 

@@ -10,8 +10,15 @@ Rectangle {
     property var safetyViewModel: (typeof safetyVM !== "undefined") ? safetyVM : null
     property var workflowViewModel: (typeof workflowVM !== "undefined") ? workflowVM : null
     property int soloQuadrant: 0 // 0 = 2x2 grid, 1 = 3D Mesh, 2 = En Face, 3 = Deep Bed XZ, 4 = Lateral YZ
-    property int q2ViewMode: 2 // 0 = HD Video, 1 = OCT En Face, 2 = AR Fusion (Video + AI Overlay)
+    property int q2ViewMode: 1 // 0 = HD Video, 1 = 3D Axial En Face Slice, 2 = AR Fusion (Video + 3D MPR Overlay)
     property real simTime: 0.0
+    property int mprManualRev: 1
+    property int mprRevision: mprManualRev + (workflowViewModel ? workflowViewModel.profileRevision * 100 : 0)
+    property real axialSliceNorm: 0.35
+    property real coronalSliceNorm: 0.50
+    property real sagittalSliceNorm: 0.55
+    property bool hasMarginAlert: ((aiViewModel && aiViewModel.hasAmberAlert) ||
+                                   (safetyViewModel && (safetyViewModel.isMotionTripped || safetyViewModel.isFpgaFaultLatched))) ? true : false
 
     Timer {
         id: simTimer
@@ -111,11 +118,12 @@ Rectangle {
 
                         Rectangle {
                             radius: 4; color: "#1e293b"
-                            implicitWidth: 70; implicitHeight: 20
+                            implicitWidth: stainBadgeText.implicitWidth + 14; implicitHeight: 20
                             Text {
+                                id: stainBadgeText
                                 anchors.centerIn: parent
-                                text: "H&E STAIN: ON"
-                                font.pixelSize: 9; font.bold: true; color: "#94a3b8"
+                                text: root.workflowViewModel ? (root.workflowViewModel.indicationBadge + " 64³ MPR") : "64³ MPR: LIVE"
+                                font.pixelSize: 9; font.bold: true; color: "#38bdf8"
                             }
                         }
 
@@ -159,15 +167,30 @@ Rectangle {
                             var dx = mouse.x - lastX
                             var dy = mouse.y - lastY
                             mesh3dArea.rotY += dx * 0.5
-                            mesh3dArea.rotX -= dy * 0.5
+                            mesh3dArea.rotX = Math.max(-80.0, Math.min(80.0, mesh3dArea.rotX - dy * 0.5))
                             lastX = mouse.x; lastY = mouse.y
                             meshCanvas.requestPaint()
                         }
                     }
 
+                    Image {
+                        id: projectionMprImage
+                        anchors.fill: parent
+                        fillMode: Image.PreserveAspectFit
+                        cache: false
+                        asynchronous: false
+                        smooth: true
+                        source: "image://mpr/projection?rev=" + root.mprRevision +
+                                "&rx=" + Math.round(mesh3dArea.rotX) +
+                                "&ry=" + Math.round(mesh3dArea.rotY) +
+                                "&alert=" + (root.hasMarginAlert ? "1" : "0")
+                        visible: status === Image.Ready
+                    }
+
                     Canvas {
                         id: meshCanvas
                         anchors.fill: parent
+                        visible: projectionMprImage.status !== Image.Ready
                         onWidthChanged: requestPaint()
                         onHeightChanged: requestPaint()
                         onPaint: {
@@ -247,7 +270,7 @@ Rectangle {
             }
         }
 
-            // Quadrant 2: En Face Cryosection Cut (XY)
+            // Quadrant 2: En-Face Optical Cut (XY)
             Rectangle {
                 id: q2Box
                 SplitView.fillWidth: true
@@ -271,7 +294,7 @@ Rectangle {
 
                         Text {
                             text: root.q2ViewMode === 0 ? "2. SURGICAL FIELD VIDEO (1080p RGB)" :
-                                  (root.q2ViewMode === 1 ? "2. EN FACE OPTICAL CRYOSECTION (OCT)" : "2. MULTI-MODAL AR SURGICAL FUSION")
+                                  (root.q2ViewMode === 1 ? "2. EN FACE OPTICAL SECTION (OCT)" : "2. MULTI-MODAL AR SURGICAL FUSION")
                             font.pixelSize: 11; font.bold: true; color: "#38bdf8"
                             MouseArea {
                                 anchors.fill: parent
@@ -293,7 +316,7 @@ Rectangle {
 
                         Item { Layout.fillWidth: true }
 
-                        // Mode Selector: Camera (HD Video) | OCT Cryosection | AR Fusion
+                        // Mode Selector: Camera (HD Video) | En-Face Optical | AR Fusion
                         RowLayout {
                             spacing: 4
 
@@ -335,7 +358,7 @@ Rectangle {
                                     }
                                 }
                                 ToolTip.visible: octModeBtn.hovered
-                                ToolTip.text: "OCT Optical Cryosection Slice"
+                                ToolTip.text: "OCT En-Face Optical Slice"
                                 onClicked: root.q2ViewMode = 1
                             }
 
@@ -362,7 +385,7 @@ Rectangle {
                         }
 
                         Text {
-                            text: root.q2ViewMode === 1 ? "Depth: 0.500 mm" : "Loupe: 4.5x"
+                            text: root.q2ViewMode === 1 ? ("Z-Slice: " + root.axialSliceNorm.toFixed(2) + " mm") : "Zoom: 4.5x"
                             font.pixelSize: 10; color: "#94a3b8"
                         }
 
@@ -388,7 +411,7 @@ Rectangle {
                         }
                     }
 
-                    // Simulated Surgical Field Camera & AR Video Canvas
+                    // Live 3D Axial Cross-Section + Surgical Field Camera / AR Video Canvas
                     Item {
                         Layout.fillWidth: true
                         Layout.fillHeight: true
@@ -396,6 +419,7 @@ Rectangle {
                         Canvas {
                             id: q2Canvas
                             anchors.fill: parent
+                            visible: (root.q2ViewMode !== 1) || (axialMprImage.status !== Image.Ready)
                             onWidthChanged: requestPaint()
                             onHeightChanged: requestPaint()
 
@@ -425,11 +449,11 @@ Rectangle {
                                 var fcy = cy + breathY;
 
                                 if (root.q2ViewMode === 1) {
-                                    // --- MODE 1: PURE OCT OPTICAL CRYOSECTION (HISTOLOGICAL SLICE) ---
+                                    // --- MODE 1: PURE OCT OPTICAL SECTION (HISTOLOGICAL SLICE) ---
                                     var octGrad = ctx.createRadialGradient(cx, cy, 10, cx, cy, s);
                                     octGrad.addColorStop(0, "#331524"); // Cellular tumor core (purple H&E)
                                     octGrad.addColorStop(0.5, "#4c1d38");
-                                    octGrad.addColorStop(1, "#1e293b"); // Normal dermis (pink/slate)
+                                    octGrad.addColorStop(1, "#1e293b"); // Normal stroma / parenchyma (pink/slate)
                                     ctx.fillStyle = octGrad;
                                     ctx.fillRect(0, 0, width, height);
 
@@ -458,16 +482,16 @@ Rectangle {
 
                                 } else {
                                     // --- MODES 0 & 2: LIVE SURGICAL FIELD VIDEO (CAMERA / AR FUSION) ---
-                                    // Photorealistic skin epidermis with coaxial surgical loupe LED illumination
-                                    var skinGrad = ctx.createRadialGradient(fcx, fcy, s * 0.1, fcx, fcy, s * 1.3);
-                                    skinGrad.addColorStop(0.0, "#d8a48f"); // Coaxial illumination center
-                                    skinGrad.addColorStop(0.35, "#c58c74");
-                                    skinGrad.addColorStop(0.75, "#a86d55");
-                                    skinGrad.addColorStop(1.0, "#5a3424"); // Surgical field vignette
-                                    ctx.fillStyle = skinGrad;
+                                    // Photorealistic surgical tissue bed with coaxial optical LED illumination
+                                    var tissueGrad = ctx.createRadialGradient(fcx, fcy, s * 0.1, fcx, fcy, s * 1.3);
+                                    tissueGrad.addColorStop(0.0, "#d8a48f"); // Coaxial illumination center
+                                    tissueGrad.addColorStop(0.35, "#c58c74");
+                                    tissueGrad.addColorStop(0.75, "#a86d55");
+                                    tissueGrad.addColorStop(1.0, "#5a3424"); // Surgical field vignette
+                                    ctx.fillStyle = tissueGrad;
                                     ctx.fillRect(0, 0, width, height);
 
-                                    // Epidermal micro-pores / follicular stippling
+                                    // Superficial tissue micro-texture / stromal stippling
                                     ctx.fillStyle = "rgba(78, 38, 20, 0.25)";
                                     for (var p = 0; p < 80; ++p) {
                                         var px = fcx + (Math.sin(p * 12.9898) * 0.5) * s * 1.7;
@@ -475,7 +499,7 @@ Rectangle {
                                         ctx.fillRect(px, py, 1.5, 1.5);
                                     }
 
-                                    // Peritumoral vascular blush / erythema
+                                    // Peritumoral microvascular perfusion blush
                                     var blushGrad = ctx.createRadialGradient(fcx, fcy, s * 0.15, fcx, fcy, s * 0.65);
                                     blushGrad.addColorStop(0.0, "rgba(225, 29, 72, 0.42)");
                                     blushGrad.addColorStop(0.65, "rgba(244, 63, 94, 0.14)");
@@ -485,9 +509,9 @@ Rectangle {
                                     ctx.arc(fcx, fcy, s * 0.65, 0, Math.PI * 2);
                                     ctx.fill();
 
-                                    // Visible nodular basal cell carcinoma lesion / central biopsy crater
+                                    // Visible focal neoplastic target lesion / central resection bed
                                     var lesionGrad = ctx.createRadialGradient(fcx - s * 0.03, fcy - s * 0.03, s * 0.02, fcx, fcy, s * 0.28);
-                                    lesionGrad.addColorStop(0.0, "#9f1239"); // nodular ulceration core
+                                    lesionGrad.addColorStop(0.0, "#9f1239"); // dense neoplastic core
                                     lesionGrad.addColorStop(0.55, "#881337");
                                     lesionGrad.addColorStop(1.0, "#4c0519");
                                     ctx.fillStyle = lesionGrad;
@@ -495,7 +519,7 @@ Rectangle {
                                     ctx.ellipse(fcx, fcy, s * 0.28, s * 0.23, Math.PI * 0.12, 0, Math.PI * 2);
                                     ctx.fill();
 
-                                    // Surgical Gentian Violet Ink Marking (Pre-Op Hand-Drawn Margin Line)
+                                    // Surgical Fiducial Ink Marking (Pre-Op Planned Margin Boundary)
                                     ctx.strokeStyle = "rgba(124, 58, 237, 0.85)";
                                     ctx.lineWidth = 2.4;
                                     ctx.lineCap = "round";
@@ -605,6 +629,27 @@ Rectangle {
                             }
                         }
 
+                        Image {
+                            id: axialMprImage
+                            anchors.fill: parent
+                            fillMode: Image.PreserveAspectFit
+                            cache: false
+                            asynchronous: false
+                            smooth: true
+                            source: "image://mpr/axial?rev=" + root.mprRevision +
+                                    "&z=" + root.axialSliceNorm.toFixed(2) +
+                                    "&alert=" + (root.hasMarginAlert ? "1" : "0")
+                            opacity: root.q2ViewMode === 2 ? 0.38 : 1.0
+                            visible: (root.q2ViewMode === 1 || root.q2ViewMode === 2) && (status === Image.Ready)
+                        }
+
+                        WheelHandler {
+                            onWheel: (event) => {
+                                var delta = (event.angleDelta.y > 0) ? 0.03 : -0.03;
+                                root.axialSliceNorm = Math.max(0.10, Math.min(0.90, root.axialSliceNorm + delta));
+                            }
+                        }
+
                         // Live Telemetry Pill Inset (Bottom-Right)
                         Rectangle {
                             anchors.bottom: parent.bottom
@@ -635,7 +680,7 @@ Rectangle {
 
                                 Text {
                                     text: root.q2ViewMode === 1 ? "OCT EN FACE (0.50 mm)" :
-                                          ((root.safetyViewModel && root.safetyViewModel.isMotionTripped) ? "MOTION FAULT (TRIPPED)" : "LIVE 1080p60 | LOUPE 4.5X")
+                                          ((root.safetyViewModel && root.safetyViewModel.isMotionTripped) ? "MOTION FAULT (TRIPPED)" : "LIVE 1080p60 | OPTICS 4.5X")
                                     font.pixelSize: 9
                                     font.bold: true
                                     color: (root.safetyViewModel && root.safetyViewModel.isMotionTripped) ? "#ef4444" : "#e2e8f0"
@@ -753,8 +798,30 @@ Rectangle {
                         color: "#020617"
                         radius: 4
 
+                        Image {
+                            id: coronalMprImage
+                            anchors.fill: parent
+                            anchors.margins: 2
+                            fillMode: Image.PreserveAspectFit
+                            cache: false
+                            asynchronous: false
+                            smooth: true
+                            source: "image://mpr/coronal?rev=" + root.mprRevision +
+                                    "&y=" + root.coronalSliceNorm.toFixed(2) +
+                                    "&alert=" + (root.hasMarginAlert ? "1" : "0")
+                            visible: status === Image.Ready
+                        }
+
+                        WheelHandler {
+                            onWheel: (event) => {
+                                var delta = (event.angleDelta.y > 0) ? 0.03 : -0.03;
+                                root.coronalSliceNorm = Math.max(0.10, Math.min(0.90, root.coronalSliceNorm + delta));
+                            }
+                        }
+
                         Canvas {
                             anchors.fill: parent
+                            visible: coronalMprImage.status !== Image.Ready
                             onWidthChanged: requestPaint()
                             onHeightChanged: requestPaint()
                             onPaint: {
@@ -763,7 +830,7 @@ Rectangle {
                                 var cx = width / 2;
                                 var cy = height * 0.4;
 
-                                // Epidermis top line
+                                // Superficial tissue surface boundary
                                 ctx.strokeStyle = "#cbd5e1";
                                 ctx.lineWidth = 2;
                                 ctx.beginPath();
@@ -834,7 +901,7 @@ Rectangle {
                         Item { Layout.fillWidth: true }
 
                         Text {
-                            text: "Cryosection: ACTIVE"
+                            text: "En-Face Optical: ACTIVE"
                             font.pixelSize: 10; color: "#94a3b8"
                         }
 
@@ -866,8 +933,30 @@ Rectangle {
                         color: "#020617"
                         radius: 4
 
+                        Image {
+                            id: sagittalMprImage
+                            anchors.fill: parent
+                            anchors.margins: 2
+                            fillMode: Image.PreserveAspectFit
+                            cache: false
+                            asynchronous: false
+                            smooth: true
+                            source: "image://mpr/sagittal?rev=" + root.mprRevision +
+                                    "&x=" + root.sagittalSliceNorm.toFixed(2) +
+                                    "&alert=" + (root.hasMarginAlert ? "1" : "0")
+                            visible: status === Image.Ready
+                        }
+
+                        WheelHandler {
+                            onWheel: (event) => {
+                                var delta = (event.angleDelta.y > 0) ? 0.03 : -0.03;
+                                root.sagittalSliceNorm = Math.max(0.10, Math.min(0.90, root.sagittalSliceNorm + delta));
+                            }
+                        }
+
                         Canvas {
                             anchors.fill: parent
+                            visible: sagittalMprImage.status !== Image.Ready
                             onWidthChanged: requestPaint()
                             onHeightChanged: requestPaint()
                             onPaint: {

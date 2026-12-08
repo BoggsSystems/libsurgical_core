@@ -1,5 +1,7 @@
 #include "streaming_ai_pipeline.hpp"
 #include "ai_factory.hpp"
+#include "onnx_inference_engine.hpp"
+#include "tensorrt_inference_engine.hpp"
 
 namespace SurgicalCore::AI {
 
@@ -29,7 +31,8 @@ bool StreamingAIPipeline::initialize() {
     orch_cfg.patch_width = config_.patch_width;
     orch_cfg.patch_depth = config_.patch_depth;
     orch_cfg.patch_slices_y = config_.patch_slices_y;
-    orch_cfg.stride_y = config_.stride_y;
+    orch_cfg.stride_y = config_.kerf_ribbon_mode ? config_.kerf_ribbon_stride_y : config_.stride_y;
+    orch_cfg.kerf_ribbon_mode = config_.kerf_ribbon_mode;
     orch_cfg.gaussian_sigma = config_.model_config.gaussian_sigma;
     orch_cfg.margin_alert_threshold_um = config_.amber_alert_threshold_um;
 
@@ -79,6 +82,22 @@ void StreamingAIPipeline::flush() {
     }
 }
 
+bool StreamingAIPipeline::process_next_slab_sync(
+    MarginMesh& out_mesh,
+    MarginClearanceReport& out_report,
+    double& out_infer_ms,
+    double& out_mesh_ms
+) {
+    if (!is_initialized_.load()) {
+        if (!initialize()) {
+            return false;
+        }
+    }
+    return orchestrator_
+        ? orchestrator_->process_next_slab_sync(out_mesh, out_report, out_infer_ms, out_mesh_ms)
+        : false;
+}
+
 void StreamingAIPipeline::reset() {
     stop();
     if (buffer_) {
@@ -91,6 +110,17 @@ void StreamingAIPipeline::reset() {
 
 bool StreamingAIPipeline::is_active() const noexcept {
     return orchestrator_ && orchestrator_->is_running();
+}
+
+bool StreamingAIPipeline::is_neural_weights_loaded() const noexcept {
+    if (!engine_) return false;
+    if (const auto* onnx = dynamic_cast<const ONNXInferenceEngine*>(engine_.get())) {
+        return onnx->is_model_loaded() && onnx->is_hardware_accelerated();
+    }
+    if (const auto* trt = dynamic_cast<const TensorRTInferenceEngine*>(engine_.get())) {
+        return trt->is_hardware_accelerated();
+    }
+    return false;
 }
 
 StreamingPipelineTelemetry StreamingAIPipeline::get_telemetry() const {

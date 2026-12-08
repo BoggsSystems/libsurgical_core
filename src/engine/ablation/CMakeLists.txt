@@ -14,6 +14,7 @@ target_include_directories(surgical_ablation PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/../../hal/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../../ai/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../ai/core
     ${CMAKE_CURRENT_SOURCE_DIR}/../oct_reconstruction/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../registration/include
 )

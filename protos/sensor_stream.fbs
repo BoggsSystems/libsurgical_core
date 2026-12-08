@@ -8,7 +8,9 @@ namespace SurgicalCore.Sensors;
 enum OpticalMode : uint8 {
     LC_OCT_INTERFEROMETRY = 0,
     RCM_EN_FACE = 1,
-    COMBINED_DUAL_BEAM = 2
+    COMBINED_DUAL_BEAM = 2,
+    PS_OCT_RETARDANCE = 3,
+    SPECKLE_VARIANCE_FLOW = 4
 }
 
 table RawInterferometryFrame {

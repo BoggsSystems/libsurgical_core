@@ -15,6 +15,8 @@ pub struct StageExportRequest {
     pub dim_x: u32,
     pub dim_y: u32,
     pub dim_z: u32,
+    pub procedure_snomed_code: Option<String>,
+    pub report_loinc_code: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -54,7 +56,7 @@ impl ClinicalRepository {
     /// 3. Atomically commits to the Transactional Outbox.
     /// Takes zero-copy reference to volume_slice.
     pub fn export_stage(&self, req: StageExportRequest, volume_slice: &[u8]) -> Result<String, String> {
-        let job_id = format!("JOB_SM_{}", self.job_counter.fetch_add(1, Ordering::SeqCst));
+        let job_id = format!("JOB_SC_{}", self.job_counter.fetch_add(1, Ordering::SeqCst));
         let study_uid = format!("1.2.826.0.1.3680043.9.7128.{}", req.patient_id.replace("MRN_", ""));
         let series_uid = format!("{}.{}", study_uid, req.stage_index);
         let sop_instance_uid = format!("{}.1", series_uid);
@@ -85,6 +87,8 @@ impl ClinicalRepository {
             laser_energy_joules: req.laser_energy_joules,
             ablation_depth_mm: req.ablation_depth_mm,
             timestamp_utc: "2026-10-29T16:00:00Z".to_string(),
+            procedure_snomed_code: req.procedure_snomed_code,
+            report_loinc_code: req.report_loinc_code,
         };
         let fhir_json = fhir_report.to_fhir_json();
 

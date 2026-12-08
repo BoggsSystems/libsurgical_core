@@ -22,29 +22,29 @@ Rectangle {
         RowLayout {
             spacing: 10
             Rectangle {
-                width: 38; height: 38; radius: 8
+                width: 48; height: 38; radius: 8
                 gradient: Gradient {
                     GradientStop { position: 0.0; color: "#0284c7" }
                     GradientStop { position: 1.0; color: "#0369a1" }
                 }
                 Text {
                     anchors.centerIn: parent
-                    text: "SM"
-                    font.pixelSize: 16
+                    text: workflowViewModel ? workflowViewModel.indicationBadge : "SC-OS"
+                    font.pixelSize: 11
                     font.bold: true
                     color: "white"
                 }
             }
             Column {
                 Text {
-                    text: "SURGICAL CORE"
+                    text: workflowViewModel ? workflowViewModel.indicationTitle : "SurgicalCore OS™ Multi-Modal Workstation"
                     font.pixelSize: 15
                     font.bold: true
                     color: "#f8fafc"
-                    font.letterSpacing: 1.2
+                    font.letterSpacing: 1.0
                 }
                 Text {
-                    text: "4K SURGEON COCKPIT RUNTIME"
+                    text: workflowViewModel ? workflowViewModel.provisioningStatus : "RUO Multi-Modal Runtime • 8-Slot Sensor Mux + <2 µs FPGA SAF-01"
                     font.pixelSize: 10
                     font.bold: true
                     color: "#38bdf8"
@@ -64,7 +64,7 @@ Rectangle {
                 border.width: 1
                 Text {
                     anchors.centerIn: parent
-                    text: "SL"
+                    text: (workflowViewModel && workflowViewModel.surgeonName !== "NOT_AUTHENTICATED") ? "MD" : "--"
                     font.pixelSize: 13
                     font.bold: true
                     color: "#38bdf8"
@@ -113,7 +113,7 @@ Rectangle {
                 }
             }
             Text {
-                text: (workflowViewModel ? workflowViewModel.anatomicalLocation : "Right Nasal Ala") +
+                text: (workflowViewModel ? workflowViewModel.anatomicalLocation : "Target Site") +
                       " • " + (workflowViewModel ? workflowViewModel.presumptiveDiagnosis : "Target Pathology")
                 font.pixelSize: 11
                 color: "#64748b"
@@ -140,7 +140,11 @@ Rectangle {
                     color: (safetyViewModel && safetyViewModel.alertLevel === "RED_TRIPPED") ? "#ef4444" : "#34d399"
                 }
                 Text {
-                    text: (safetyViewModel && safetyViewModel.alertLevel === "RED_TRIPPED") ? "E-STOP FAULT" : "SYSTEM SAFE"
+                    text: safetyViewModel
+                          ? (safetyViewModel.isFpgaFaultLatched
+                             ? ("FAULT: " + safetyViewModel.latchedFaultCauseText + " • ΔN_clk=" + safetyViewModel.faultClkDelta + " (<2µs)")
+                             : (safetyViewModel.stateText + " • GATE: " + safetyViewModel.aomStateText + " • SAF-01: " + safetyViewModel.shutterStateText))
+                          : "STANDBY • GATE: BLANKED (<1µs) • SAF-01: DROPPED_SAFE"
                     font.pixelSize: 11
                     font.bold: true
                     color: (safetyViewModel && safetyViewModel.alertLevel === "RED_TRIPPED") ? "#fca5a5" : "#6ee7b7"

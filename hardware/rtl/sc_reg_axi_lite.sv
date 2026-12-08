@@ -1,5 +1,5 @@
 // AXI4-Lite BAR0 Register File (0x0000 - 0x004C)
-// Implements SmartMohs FPGARegisters + 64-bit Galvo FIFO push port.
+// Implements SurgicalCore FPGARegisters + 64-bit Galvo FIFO push port.
 
 module sc_reg_axi_lite
     import sc_pkg::*;
@@ -32,7 +32,14 @@ module sc_reg_axi_lite
     output logic        laser_en_req_o,
     output logic        reset_interlock_o,
     output logic        watchdog_kick_o,
+    output logic        parity_check_en_o,
+    output logic        underrun_check_en_o,
     output logic [31:0] motion_disp_sw_o,
+    output logic [31:0] motion_limit_um_o,
+    output logic [31:0] min_sdf_um_o,
+    output logic [31:0] safety_floor_um_o,
+    output logic [31:0] pacer_cycles_o,
+    output logic [31:0] active_phy_mask_o,
 
     // FIFO Push & Control
     output logic        fifo_flush_o,
@@ -43,6 +50,7 @@ module sc_reg_axi_lite
     input  logic        interlock_ok_i,
     input  logic        laser_active_i,
     input  shutter_state_t   shutter_state_i,
+    input  aom_rf_state_t    aom_rf_state_i,
     input  interlock_cause_t latched_cause_i,
     input  logic        estop_closed_ok_i,
     input  logic        fifo_empty_i,
@@ -52,7 +60,8 @@ module sc_reg_axi_lite
     input  logic [31:0] fifo_depth_i,
     input  logic [31:0] crater_depth_um_i,
     input  logic [31:0] energy_delivered_uj_i,
-    input  logic [31:0] vaporized_voxels_i
+    input  logic [31:0] vaporized_voxels_i,
+    input  logic [31:0] fault_clk_delta_i
 );
 
     logic [31:0] sys_ctrl_reg;
@@ -78,8 +87,10 @@ module sc_reg_axi_lite
     assign eff_awaddr = aw_seen ? aw_addr_lat : s_axi_awaddr;
     assign eff_wdata  = w_seen  ? w_data_lat  : s_axi_wdata;
 
-    assign arm_req_o      = sys_ctrl_reg[0];
-    assign laser_en_req_o = sys_ctrl_reg[1];
+    assign arm_req_o           = sys_ctrl_reg[0];
+    assign laser_en_req_o      = sys_ctrl_reg[1];
+    assign parity_check_en_o   = sys_ctrl_reg[3] || active_phy_mask_o[31];
+    assign underrun_check_en_o = sys_ctrl_reg[4] || active_phy_mask_o[30];
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -93,6 +104,11 @@ module sc_reg_axi_lite
             sys_ctrl_reg      <= 32'd0;
             watchdog_reg      <= 32'd0;
             motion_disp_sw_o  <= 32'd0;
+            motion_limit_um_o <= MAX_MOTION_UM;
+            min_sdf_um_o      <= DEFAULT_MIN_SDF_UM;
+            safety_floor_um_o <= 32'd0;
+            pacer_cycles_o    <= 32'd0;
+            active_phy_mask_o <= DEFAULT_ACTIVE_PHY_MASK;
             fifo_lo_reg       <= 32'd0;
             fifo_push_data_o  <= 64'd0;
             fifo_push_valid_o <= 1'b0;
@@ -124,6 +140,7 @@ module sc_reg_axi_lite
                 case (eff_awaddr)
                     REG_SYSTEM_CONTROL: begin
                         sys_ctrl_reg[1:0] <= eff_wdata[1:0];
+                        sys_ctrl_reg[4:3] <= eff_wdata[4:3];
                         if (eff_wdata[2]) begin
                             reset_interlock_o <= 1'b1;
                         end
@@ -134,6 +151,21 @@ module sc_reg_axi_lite
                     end
                     REG_MOTION_DISPLACEMENT_UM: begin
                         motion_disp_sw_o <= eff_wdata;
+                    end
+                    REG_MOTION_LIMIT_UM: begin
+                        motion_limit_um_o <= eff_wdata;
+                    end
+                    REG_MIN_SDF_UM: begin
+                        min_sdf_um_o <= eff_wdata;
+                    end
+                    REG_SAFETY_FLOOR_UM: begin
+                        safety_floor_um_o <= eff_wdata;
+                    end
+                    REG_PACER_CYCLES: begin
+                        pacer_cycles_o <= eff_wdata;
+                    end
+                    REG_ACTIVE_PHY_MASK: begin
+                        active_phy_mask_o <= eff_wdata;
                     end
                     REG_FIFO_PUSH_LO: begin
                         fifo_lo_reg <= eff_wdata;
@@ -163,7 +195,8 @@ module sc_reg_axi_lite
                     REG_STATUS_FLAGS:           s_axi_rdata <= {27'd0, fifo_full_i, fifo_empty_i, interlock_ok_i, laser_active_i, 1'b1};
                     REG_SHUTTER_STATE:          s_axi_rdata <= {30'd0, shutter_state_i};
                     REG_WATCHDOG_HEARTBEAT:     s_axi_rdata <= watchdog_reg;
-                    REG_INTERLOCK_CAUSE:        s_axi_rdata <= {29'd0, latched_cause_i};
+                    REG_INTERLOCK_CAUSE:        s_axi_rdata <= {28'd0, latched_cause_i};
+                    REG_AOM_RF_STATE:           s_axi_rdata <= {30'd0, aom_rf_state_i};
                     REG_GALVO_QUEUE_HEAD:       s_axi_rdata <= fifo_head_i;
                     REG_GALVO_QUEUE_TAIL:       s_axi_rdata <= fifo_tail_i;
                     REG_ESTOP_STATE:            s_axi_rdata <= {31'd0, estop_closed_ok_i};
@@ -171,7 +204,13 @@ module sc_reg_axi_lite
                     REG_CRATER_DEPTH_UM:        s_axi_rdata <= crater_depth_um_i;
                     REG_ENERGY_DELIVERED_UJ:    s_axi_rdata <= energy_delivered_uj_i;
                     REG_VAPORIZED_VOXELS:       s_axi_rdata <= vaporized_voxels_i;
+                    REG_MOTION_LIMIT_UM:        s_axi_rdata <= motion_limit_um_o;
                     REG_FIFO_DEPTH:             s_axi_rdata <= fifo_depth_i;
+                    REG_MIN_SDF_UM:             s_axi_rdata <= min_sdf_um_o;
+                    REG_SAFETY_FLOOR_UM:        s_axi_rdata <= safety_floor_um_o;
+                    REG_PACER_CYCLES:           s_axi_rdata <= pacer_cycles_o;
+                    REG_ACTIVE_PHY_MASK:        s_axi_rdata <= active_phy_mask_o;
+                    REG_FAULT_CLK_DELTA:        s_axi_rdata <= fault_clk_delta_i;
                     default:                    s_axi_rdata <= 32'hFFFF_FFFF;
                 endcase
             end else if (s_axi_rvalid && s_axi_rready) begin

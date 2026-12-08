@@ -1,9 +1,13 @@
 #include "procedure_profile_runner.hpp"
 
+#include "f_theta_compensator.hpp"
+#include "galvo_trajectory_planner.hpp"
+#include "hand_eye_calibrator.hpp"
 #include "margin_clearance_calculator.hpp"
 #include "model_config.hpp"
 #include "onnx_inference_engine.hpp"
 #include "segmentation_types.hpp"
+#include "spatial_registration_engine.hpp"
 #include "svo_volume.hpp"
 
 #include <algorithm>
@@ -399,6 +403,22 @@ struct ProcedureProfileRunner::Impl {
     AI::MarginMesh                                           tumor_mesh{};
     std::unique_ptr<AI::MarginClearanceCalculator>           clearance_calc{};
     AI::MarginClearanceReport                                clearance_report{};
+
+    // Closed-Loop 3D SE(3) Registration, Hand-Eye Calibration & F-Theta Trajectory Planning
+    Registration::SpatialRegistrationEngine                  registration_engine{};
+    std::shared_ptr<Ablation::FThetaCompensator>             f_theta_compensator{};
+    std::unique_ptr<Ablation::GalvoTrajectoryPlanner>        trajectory_planner{};
+    std::vector<Ablation::Point3D>                           trajectory_waypoints_mm{};
+    std::vector<Ablation::GalvoTrajectoryPoint>              planned_trajectory{};
+    Ablation::Point3D                                        prev_commanded_actuator_mm{0.0f, 0.0f, 0.0f};
+    bool                                                     has_prev_actuator_target{false};
+
+    bool                                                     has_custom_world_to_actuator{false};
+    Registration::Matrix4x4f                                 custom_world_to_actuator{Registration::Matrix4x4f::identity()};
+    bool                                                     has_custom_max_reg_error{false};
+    float                                                    max_registration_error_um{80.0f};
+    float                                                    injected_registration_residual_um{0.0f};
+    ClosedLoopKinematicsTelemetry                            last_kinematics{};
 
     float    required_min_confidence{0.80f};
     float    max_allowed_force_n{0.0f};
@@ -879,9 +899,14 @@ bool ProcedureProfileRunner::configure_and_arm(std::string& out_error) {
     manifest.technician_pubkey_pem = arming_report_.technician_pubkey_pem;
     manifest.technician_ecdsa_sig_hex = arming_report_.technician_ecdsa_sig_hex;
 
-    arming_report_.virtual_hil_armed = AI::OnnxContainerGuard::validate_for_arming(
-        manifest, AI::ExecutionTargetMode::VIRTUAL_HIL, arming_report_.virtual_hil_reason);
-    if (!arming_report_.virtual_hil_armed) {
+    const auto hil_validation = AI::OnnxContainerGuard::validate_and_load_for_arming(
+        manifest, AI::ExecutionTargetMode::VIRTUAL_HIL);
+    arming_report_.virtual_hil_armed = hil_validation.allowed;
+    arming_report_.virtual_hil_reason = hil_validation.reason;
+    if (!hil_validation.computed_sha256_hex.empty()) {
+        arming_report_.computed_sha256_hex = hil_validation.computed_sha256_hex;
+    }
+    if (!arming_report_.virtual_hil_armed || !hil_validation.verified_model_bytes) {
         out_error = "VIRTUAL_HIL arming validation failed: " + arming_report_.virtual_hil_reason;
         return false;
     }
@@ -948,10 +973,11 @@ bool ProcedureProfileRunner::configure_and_arm(std::string& out_error) {
         ? (100'000'000U / primary_phy.pacer_hz)
         : 5000U;
 
-    // 4. Initialize Real 3D ONNX Inference Engine (micro_unet3d_64.onnx) & 3D Clearance Calculator
+    // 4. Initialize Real 3D ONNX Inference Engine Zero-Copy from Verified In-Memory Buffer (No TOCTOU)
     AI::ModelConfig ai_cfg{};
     ai_cfg.backend = AI::BackendType::ONNX_RUNTIME;
     ai_cfg.model_file_path = arming_report_.resolved_onnx_path;
+    ai_cfg.allow_heuristic_fallback = false;
     ai_cfg.window_size_x = 64U;
     ai_cfg.window_size_y = 64U;
     ai_cfg.window_size_z = 64U;
@@ -959,9 +985,68 @@ bool ProcedureProfileRunner::configure_and_arm(std::string& out_error) {
     ai_cfg.safety_buffer_margin_um = static_cast<float>(profile_.fpga_bar0_safety.min_sdf_floor_um);
 
     impl_->onnx_engine = std::make_unique<AI::ONNXInferenceEngine>(ai_cfg);
-    if (!impl_->onnx_engine->is_model_loaded()) {
-        out_error = "Failed to load ONNX model: " + arming_report_.resolved_onnx_path;
+    if (!impl_->onnx_engine->initialize_from_verified_buffer(hil_validation.verified_model_bytes) ||
+        !impl_->onnx_engine->is_model_loaded()) {
+        out_error = "Failed to initialize ONNX session from verified container buffer: " +
+                    arming_report_.resolved_onnx_path;
         return false;
+    }
+
+    // 5. Initialize 3D SE(3) SpatialRegistrationEngine (AX = XB Hand-Eye Calibration) & 20 kHz Trajectory Planner
+    auto make_rot_trans = [](char axis, float angle_rad, float tx, float ty, float tz) {
+        Registration::Matrix4x4f M = Registration::Matrix4x4f::identity();
+        const float c = std::cos(angle_rad);
+        const float s = std::sin(angle_rad);
+        if (axis == 'x') {
+            M.m[5] = c;  M.m[6]  = -s;
+            M.m[9] = s;  M.m[10] =  c;
+        } else if (axis == 'y') {
+            M.m[0] =  c; M.m[2]  = s;
+            M.m[8] = -s; M.m[10] = c;
+        } else {
+            M.m[0] = c;  M.m[1] = -s;
+            M.m[4] = s;  M.m[5] =  c;
+        }
+        M.m[3] = tx;
+        M.m[7] = ty;
+        M.m[11] = tz;
+        return M;
+    };
+
+    const Registration::Matrix4x4f X_actuator_to_world =
+        impl_->has_custom_world_to_actuator
+            ? impl_->custom_world_to_actuator.inverse_rigid()
+            : Registration::Matrix4x4f::identity();
+    const Registration::Matrix4x4f X_world_to_actuator = X_actuator_to_world.inverse_rigid();
+
+    const std::vector<Registration::Matrix4x4f> B_laser_motions = {
+        make_rot_trans('x', 0.35f,  4.0f, -1.0f,  0.5f),
+        make_rot_trans('y', 0.32f, -2.0f,  5.0f,  1.0f),
+        make_rot_trans('z', 0.38f,  1.5f,  2.5f, -3.0f)
+    };
+    std::vector<Registration::Matrix4x4f> A_world_motions;
+    A_world_motions.reserve(B_laser_motions.size());
+    for (const auto& B : B_laser_motions) {
+        A_world_motions.push_back(X_actuator_to_world * B * X_world_to_actuator);
+    }
+
+    impl_->registration_engine.set_synthetic_respiration_enabled(false);
+    const auto hand_eye_res = impl_->registration_engine.calibrate_hand_eye(A_world_motions, B_laser_motions);
+    if (!hand_eye_res.converged) {
+        out_error = "Hand-Eye SE(3) calibration failed to converge during arming";
+        return false;
+    }
+    if (impl_->has_custom_world_to_actuator) {
+        impl_->registration_engine.set_world_to_actuator_transform(impl_->custom_world_to_actuator);
+    }
+
+    impl_->f_theta_compensator = std::make_shared<Ablation::FThetaCompensator>();
+    impl_->trajectory_planner = std::make_unique<Ablation::GalvoTrajectoryPlanner>(impl_->f_theta_compensator);
+    impl_->trajectory_waypoints_mm.reserve(4U);
+    impl_->planned_trajectory.reserve(512U);
+    impl_->has_prev_actuator_target = false;
+    if (!impl_->has_custom_max_reg_error) {
+        impl_->max_registration_error_um = static_cast<float>(profile_.fpga_bar0_safety.max_motion_um);
     }
 
     impl_->svo_volume = std::make_unique<Reconstruction::SVOVolume>(
@@ -992,6 +1077,10 @@ bool ProcedureProfileRunner::rearm_bar0_nominal() {
     for (auto& twin : impl_->sensor_twins) {
         twin->clear_fault_injections();
     }
+    impl_->registration_engine.reset_motion_interlock();
+    impl_->injected_registration_residual_um = 0.0f;
+    impl_->has_prev_actuator_target = false;
+    impl_->last_kinematics.registration_veto_triggered = false;
 
     auto& fpga = *impl_->fpga_bus;
     fpga.set_watchdog_timeout_ms(250U);
@@ -1188,21 +1277,141 @@ bool ProcedureProfileRunner::execute_single_closed_loop_tick(
     out_min_sdf_um = static_cast<int32_t>(std::lround(resolved_sdf_um));
     fpga.write_reg32(HAL::FPGARegisters::REG_MIN_SDF_UM, static_cast<uint32_t>(out_min_sdf_um));
 
-    // 3. Multi-PHY 64-Bit Even-Parity Actuation Push into BAR0
-    const uint32_t tick_idx = impl_->loop_seq++;
-    const HAL::ActuatorSetpoint sp = build_nominal_setpoint(tick_idx, true);
+    // 3. True 3D SE(3) Spatial Registration (T_sensor_to_world x T_world_to_actuator) & Trajectory Planning
+    const float half_span_x_um = 32.0f * pitch.x;
+    const float half_span_y_um = 32.0f * pitch.y;
+    float centroid_x_um = half_span_x_um;
+    float centroid_y_um = half_span_y_um;
+    float centroid_z_um = 20.0f * pitch.z;
+    const bool has_segmented_target = !impl_->tumor_mesh.vertices.empty();
+
+    if (has_segmented_target) {
+        double sx = 0.0;
+        double sy = 0.0;
+        double sz = 0.0;
+        for (const auto& v : impl_->tumor_mesh.vertices) {
+            sx += static_cast<double>(v.pos.x);
+            sy += static_cast<double>(v.pos.y);
+            sz += static_cast<double>(v.pos.z);
+        }
+        const double inv_n = 1.0 / static_cast<double>(impl_->tumor_mesh.vertices.size());
+        centroid_x_um = static_cast<float>(sx * inv_n);
+        centroid_y_um = static_cast<float>(sy * inv_n);
+        centroid_z_um = static_cast<float>(sz * inv_n);
+    } else {
+        double w_sum = 0.0;
+        double wx = 0.0;
+        double wy = 0.0;
+        double wz = 0.0;
+        for (uint32_t y = 3U; y < 61U; ++y) {
+            for (uint32_t z = 3U; z < 41U; ++z) {
+                const size_t row = (static_cast<size_t>(y) * kDim + z) * kDim;
+                for (uint32_t x = 3U; x < 61U; ++x) {
+                    const float p = probs[row + x];
+                    if (p >= 0.50f) {
+                        const double w = static_cast<double>(p);
+                        w_sum += w;
+                        wx += w * static_cast<double>(x) * static_cast<double>(pitch.x);
+                        wy += w * static_cast<double>(y) * static_cast<double>(pitch.y);
+                        wz += w * static_cast<double>(z) * static_cast<double>(pitch.z);
+                    }
+                }
+            }
+        }
+        if (w_sum > 0.0) {
+            centroid_x_um = static_cast<float>(wx / w_sum);
+            centroid_y_um = static_cast<float>(wy / w_sum);
+            centroid_z_um = static_cast<float>(wz / w_sum);
+        }
+    }
+
+    const Registration::Point3D p_sensor_mm{
+        (centroid_x_um - half_span_x_um) * 1.0e-3f,
+        (centroid_y_um - half_span_y_um) * 1.0e-3f,
+        centroid_z_um * 1.0e-3f
+    };
+
+    Registration::Matrix4x4f T_sensor_to_world{};
+    std::copy(
+        std::begin(snap.primary_volume.T_sensor_to_world),
+        std::end(snap.primary_volume.T_sensor_to_world),
+        T_sensor_to_world.m.begin());
+
+    HAL::StereoFrameView track_view{};
+    track_view.frame_index  = snap.primary_volume.frame_seq;
+    track_view.timestamp_ns = snap.latest_timestamp_ns;
+    track_view.pose_x_mm    = snap.fused_pose_delta_um[0] * 1.0e-3f;
+    track_view.pose_y_mm    = snap.fused_pose_delta_um[1] * 1.0e-3f;
+    track_view.pose_z_mm    = snap.fused_pose_delta_um[2] * 1.0e-3f;
+    (void)impl_->registration_engine.update_tracking_frame(track_view);
+
+    const float live_reg_residual_um = std::max(
+        impl_->registration_engine.get_telemetry().tracking_error_um,
+        impl_->injected_registration_residual_um);
+    bool reg_veto = false;
+    if (live_reg_residual_um > impl_->max_registration_error_um) {
+        reg_veto = true;
+        if (fpga.get_interlock_status().is_cleared) {
+            fpga.trip_interlock(HAL::InterlockCause::GALVO_POSITION_ERROR);
+        }
+    }
+
+    Registration::Point3D p_world_mm{};
+    const Registration::Point3D p_actuator_mm =
+        impl_->registration_engine.transform_sensor_to_actuator_se3(p_sensor_mm, T_sensor_to_world, &p_world_mm);
+
+    const std::array<float, 3> target_act_arr{p_actuator_mm.x, p_actuator_mm.y, p_actuator_mm.z};
+    std::array<float, 3> clamped_act_arr{0.0f, 0.0f, 0.0f};
+    bool was_clamped = false;
+
+    (void)impl_->loop_seq++;
+    const HAL::ActuatorSetpoint sp = compute_se3_closed_loop_setpoint(
+        target_act_arr,
+        /*gate_open=*/!reg_veto,
+        /*has_positive_margin=*/has_segmented_target,
+        /*ecg_window_ok=*/snap.ecg_rwave_in_window,
+        clamped_act_arr,
+        was_clamped);
+
+    // 4. Multi-PHY 64-Bit Even-Parity Actuation Push into BAR0
     bool pushed = false;
     if (fpga.get_interlock_status().is_cleared) {
         pushed = impl_->actuator_driver->push_to_fpga(fpga, sp);
         fpga.feed_watchdog(monotonic_now_ns());
     }
 
+    const uint8_t packed_seq = static_cast<uint8_t>(
+        ((impl_->actuator_driver->frames_pushed() > 0ULL)
+             ? (impl_->actuator_driver->frames_pushed() - 1ULL)
+             : 0ULL) & 0x3FULL);
+    const HAL::PackedActuatorFrame packed_frame = HAL::ActuatorFramePacker::pack(
+        static_cast<HAL::ActuatorPhyId>(primary_phy.phy_id),
+        packed_seq,
+        sp.ch_a,
+        sp.ch_b,
+        sp.ch_c,
+        sp.actuation_gate,
+        sp.is_positive_margin,
+        sp.phy_submode);
+
+    impl_->last_kinematics.target_centroid_sensor_mm = {p_sensor_mm.x, p_sensor_mm.y, p_sensor_mm.z};
+    impl_->last_kinematics.min_sdf_vector_sensor_um  = {0.0f, 0.0f, resolved_sdf_um};
+    impl_->last_kinematics.target_world_mm           = {p_world_mm.x, p_world_mm.y, p_world_mm.z};
+    impl_->last_kinematics.target_actuator_mm        = target_act_arr;
+    impl_->last_kinematics.clamped_actuator_mm       = clamped_act_arr;
+    impl_->last_kinematics.registration_residual_um  = live_reg_residual_um;
+    impl_->last_kinematics.max_registration_error_um = impl_->max_registration_error_um;
+    impl_->last_kinematics.registration_veto_triggered = reg_veto;
+    impl_->last_kinematics.workspace_clamped         = was_clamped;
+    impl_->last_kinematics.last_setpoint             = sp;
+    impl_->last_kinematics.last_packed_frame         = packed_frame;
+
     const auto t_loop_end = std::chrono::steady_clock::now();
     out_loop_ms = std::chrono::duration<double, std::milli>(t_loop_end - t_loop_start).count();
     const uint32_t loop_us = static_cast<uint32_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(t_loop_end - t_loop_start).count());
 
-    // 4. Zero-PHI 64-Byte Hardware Flight Recorder Sample
+    // 5. Zero-PHI 64-Byte Hardware Flight Recorder Sample
     impl_->rtl_clk_tick += impl_->pacer_cycles;
     impl_->blackbox.record_from_fpga(
         fpga,
@@ -1471,6 +1680,10 @@ HazardVerificationResult ProcedureProfileRunner::run_hazard_scenario(HazardScena
     for (auto& twin : impl_->sensor_twins) {
         twin->clear_fault_injections();
     }
+    impl_->registration_engine.reset_motion_interlock();
+    impl_->injected_registration_residual_um = 0.0f;
+    impl_->has_prev_actuator_target = false;
+    impl_->last_kinematics.registration_veto_triggered = false;
 
     res.passed =
         !status_after_fault.is_cleared &&
@@ -1492,6 +1705,209 @@ const Safety::BlackBox524BRecorder& ProcedureProfileRunner::blackbox_recorder() 
 
 std::string ProcedureProfileRunner::export_vv_certificate_json() const {
     return impl_->blackbox.synthesize_vv_certificate_json();
+}
+
+bool ProcedureProfileRunner::replace_sensor_slot_driver(
+    uint8_t slot_id,
+    std::shared_ptr<HAL::ISensorDriver> driver)
+{
+    if (!driver) {
+        return false;
+    }
+    (void)impl_->sensor_ring.unregister_sensor(slot_id);
+    if (!impl_->sensor_ring.register_sensor(slot_id, driver)) {
+        return false;
+    }
+    if (!driver->is_running()) {
+        return driver->start();
+    }
+    return true;
+}
+
+void ProcedureProfileRunner::set_world_to_actuator_transform(
+    const std::array<float, 16>& T_world_to_actuator_row_major) noexcept
+{
+    Registration::Matrix4x4f M{};
+    M.m = T_world_to_actuator_row_major;
+    impl_->custom_world_to_actuator = M;
+    impl_->has_custom_world_to_actuator = true;
+    impl_->registration_engine.set_world_to_actuator_transform(M);
+}
+
+std::array<float, 16> ProcedureProfileRunner::get_world_to_actuator_transform() const noexcept {
+    return impl_->registration_engine.get_world_to_actuator_transform().m;
+}
+
+void ProcedureProfileRunner::set_max_registration_error_um(float max_error_um) noexcept {
+    impl_->max_registration_error_um = std::max(0.0f, max_error_um);
+    impl_->has_custom_max_reg_error = true;
+}
+
+void ProcedureProfileRunner::inject_registration_residual_um(float residual_um) noexcept {
+    impl_->injected_registration_residual_um = std::max(0.0f, residual_um);
+}
+
+bool ProcedureProfileRunner::step_closed_loop_tick(
+    double* out_loop_ms,
+    double* out_onnx_ms,
+    int32_t* out_min_sdf_um)
+{
+    if (!is_armed_) {
+        return false;
+    }
+    double l_ms = 0.0;
+    double o_ms = 0.0;
+    int32_t sdf_um = 0;
+    const bool ok = execute_single_closed_loop_tick(l_ms, o_ms, sdf_um);
+    if (out_loop_ms) *out_loop_ms = l_ms;
+    if (out_onnx_ms) *out_onnx_ms = o_ms;
+    if (out_min_sdf_um) *out_min_sdf_um = sdf_um;
+    return ok;
+}
+
+ClosedLoopKinematicsTelemetry ProcedureProfileRunner::last_kinematics_telemetry() const noexcept {
+    return impl_->last_kinematics;
+}
+
+HAL::ActuatorSetpoint ProcedureProfileRunner::compute_se3_closed_loop_setpoint(
+    const std::array<float, 3>& target_actuator_mm,
+    bool gate_open,
+    bool has_positive_margin,
+    bool ecg_window_ok,
+    std::array<float, 3>& out_clamped_mm,
+    bool& out_was_clamped) noexcept
+{
+    const auto& phy = profile_.actuator_phys.front();
+    HAL::ActuatorSetpoint sp{};
+    out_was_clamped = false;
+
+    const float raw_x = target_actuator_mm[0];
+    const float raw_y = target_actuator_mm[1];
+    const float raw_z = target_actuator_mm[2];
+
+    switch (static_cast<HAL::ActuatorPhyId>(phy.phy_id)) {
+        case HAL::ActuatorPhyId::XY2_100: {
+            float half_field_mm = 10.0f;
+            if (impl_->f_theta_compensator) {
+                half_field_mm = impl_->f_theta_compensator->get_parameters().field_size_mm * 0.5f;
+            }
+            const float cx = std::clamp(raw_x, -half_field_mm, half_field_mm);
+            const float cy = std::clamp(raw_y, -half_field_mm, half_field_mm);
+            const float cz = std::clamp(raw_z, -5.0f, 5.0f);
+            out_was_clamped = (cx != raw_x) || (cy != raw_y) || (cz != raw_z);
+            out_clamped_mm = {cx, cy, cz};
+
+            int16_t gx_counts = 0;
+            int16_t gy_counts = 0;
+            const Ablation::Point3D target_pt{cx, cy, cz};
+
+            if (impl_->trajectory_planner) {
+                impl_->trajectory_waypoints_mm.clear();
+                if (impl_->has_prev_actuator_target) {
+                    impl_->trajectory_waypoints_mm.push_back(impl_->prev_commanded_actuator_mm);
+                }
+                impl_->trajectory_waypoints_mm.push_back(target_pt);
+
+                Ablation::LaserParams laser{};
+                laser.pulse_energy_uj = 12.5f;
+                laser.repetition_rate_khz = 200.0f;
+                if (impl_->trajectory_planner->plan_trajectory(
+                        impl_->trajectory_waypoints_mm, laser, impl_->planned_trajectory) &&
+                    !impl_->planned_trajectory.empty()) {
+                    gx_counts = impl_->planned_trajectory.back().galvo_x_counts;
+                    gy_counts = impl_->planned_trajectory.back().galvo_y_counts;
+                } else if (impl_->f_theta_compensator) {
+                    (void)impl_->f_theta_compensator->forward_compensate(cx, cy, gx_counts, gy_counts);
+                }
+            } else if (impl_->f_theta_compensator) {
+                (void)impl_->f_theta_compensator->forward_compensate(cx, cy, gx_counts, gy_counts);
+            }
+
+            impl_->prev_commanded_actuator_mm = target_pt;
+            impl_->has_prev_actuator_target = true;
+
+            sp.ch_a = gx_counts;
+            sp.ch_b = gy_counts;
+            sp.ch_c = 13U;
+            sp.actuation_gate = gate_open;
+            sp.is_positive_margin = has_positive_margin;
+            sp.phy_submode = 0x1U;
+            break;
+        }
+
+        case HAL::ActuatorPhyId::HIFU_SPI: {
+            const float cx = std::clamp(raw_x, -50.0f, 50.0f);
+            const float cy = std::clamp(raw_y, -50.0f, 50.0f);
+            const float cz = std::clamp(raw_z, 0.0f, 120.0f);
+            out_was_clamped = (cx != raw_x) || (cy != raw_y) || (cz != raw_z);
+            out_clamped_mm = {cx, cy, cz};
+            sp = HAL::HifuSpiActuatorDriver::make_focal_setpoint(cx, cy, 85.0f, gate_open);
+            sp.is_positive_margin = has_positive_margin;
+            break;
+        }
+
+        case HAL::ActuatorPhyId::ROBOT_CANFD: {
+            const float cx = std::clamp(raw_x, -25.0f, 25.0f);
+            const float cy = std::clamp(raw_y, -25.0f, 25.0f);
+            const float cz = std::clamp(raw_z, -25.0f, 25.0f);
+            out_was_clamped = (cx != raw_x) || (cy != raw_y) || (cz != raw_z);
+            out_clamped_mm = {cx, cy, cz};
+            // Proportional Cartesian position-delta velocity servoing (mm -> mm/s)
+            const float vx = std::clamp(cx * 4.0f, -25.0f, 25.0f);
+            const float vy = std::clamp(cy * 4.0f, -25.0f, 25.0f);
+            const float vz = std::clamp(cz * 1.0f, -10.0f, 10.0f);
+            sp = HAL::RobotCanFdActuatorDriver::make_velocity_setpoint(vx, vy, vz, gate_open);
+            sp.is_positive_margin = has_positive_margin;
+            break;
+        }
+
+        case HAL::ActuatorPhyId::PIEZO_DAC: {
+            const float cx = std::clamp(raw_x, -0.100f, 0.100f);
+            const float cy = std::clamp(raw_y, -0.100f, 0.100f);
+            const float cz = std::clamp(raw_z, -0.025f, 0.025f);
+            out_was_clamped = (cx != raw_x) || (cy != raw_y) || (cz != raw_z);
+            out_clamped_mm = {cx, cy, cz};
+            sp = HAL::PiezoDacActuatorDriver::make_stage_setpoint(
+                100.0f + cx * 1000.0f,
+                100.0f + cy * 1000.0f,
+                25.0f + cz * 1000.0f,
+                gate_open);
+            sp.is_positive_margin = has_positive_margin;
+            break;
+        }
+
+        case HAL::ActuatorPhyId::IRE_HV: {
+            const float cx = std::clamp(raw_x, -15.0f, 15.0f);
+            const float cy = std::clamp(raw_y, -15.0f, 15.0f);
+            const float cz = std::clamp(raw_z, -15.0f, 15.0f);
+            out_was_clamped = (cx != raw_x) || (cy != raw_y) || (cz != raw_z);
+            out_clamped_mm = {cx, cy, cz};
+
+            uint16_t pair_mask = 0x000FU;
+            if (std::abs(cx) > 0.25f || std::abs(cy) > 0.25f) {
+                pair_mask = 0U;
+                pair_mask |= (cx >= 0.0f) ? 0x0003U : 0x000CU;
+                pair_mask |= (cy >= 0.0f) ? 0x0030U : 0x00C0U;
+            }
+            const bool ire_gate = gate_open && (!profile_.fpga_bar0_safety.require_ecg_rwave_sync || ecg_window_ok);
+            sp = HAL::IreHvActuatorDriver::make_pulse_setpoint(pair_mask, 20U, 2400U, ire_gate);
+            sp.is_positive_margin = has_positive_margin;
+            break;
+        }
+
+        default: {
+            out_clamped_mm = target_actuator_mm;
+            sp.actuation_gate = gate_open;
+            sp.is_positive_margin = has_positive_margin;
+            sp.ch_c = 1000U;
+            break;
+        }
+    }
+
+    if (sp.ch_c > phy.max_ch_c_counts) {
+        sp.ch_c = phy.max_ch_c_counts;
+    }
+    return sp;
 }
 
 } // namespace SurgicalCore::Benchmark

@@ -18,11 +18,13 @@ std::unique_ptr<ISegmentationEngine> AIFactory::create_engine(
 }
 
 std::unique_ptr<ISegmentationEngine> AIFactory::create_onnx_engine(
-    const std::string& model_path
+    const std::string& model_path,
+    bool allow_heuristic_fallback
 ) {
     ModelConfig cfg;
     cfg.backend = BackendType::ONNX_RUNTIME;
     cfg.model_file_path = model_path;
+    cfg.allow_heuristic_fallback = allow_heuristic_fallback;
     return std::make_unique<ONNXInferenceEngine>(cfg);
 }
 

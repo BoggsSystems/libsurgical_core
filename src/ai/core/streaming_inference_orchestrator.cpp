@@ -46,7 +46,7 @@ bool StreamingInferenceOrchestrator::start() {
 
     stop_requested_.store(false);
     is_running_.store(true);
-    current_y_ = 0;
+    current_y_.store(0U, std::memory_order_release);
 
     worker_thread_ = std::thread([this]() {
         worker_loop();
@@ -76,13 +76,15 @@ bool StreamingInferenceOrchestrator::process_next_slab_sync(
     double& out_infer_ms,
     double& out_mesh_ms
 ) {
+    std::lock_guard<std::mutex> exec_lock(slab_exec_mutex_);
     const uint32_t step_stride = std::max(1u, config_.stride_y);
-    if (buffer_.highest_y() < current_y_ + config_.patch_slices_y - 1) {
+    const uint32_t cur_y = current_y_.load(std::memory_order_acquire);
+    if (buffer_.highest_y() < cur_y + config_.patch_slices_y - 1) {
         return false;
     }
 
     // Extract contiguous 3D slab directly into patch_volume_ storage (zero intermediate buffer or slice loop)
-    if (!buffer_.extract_slab(current_y_, config_.patch_slices_y,
+    if (!buffer_.extract_slab(cur_y, config_.patch_slices_y,
                               patch_volume_->data(), patch_volume_->total_voxels())) {
         return false;
     }
@@ -114,15 +116,18 @@ bool StreamingInferenceOrchestrator::process_next_slab_sync(
         sum_mesh_ms_ += out_mesh_ms;
     }
 
-    current_y_ += step_stride;
+    current_y_.store(cur_y + step_stride, std::memory_order_release);
     return true;
 }
 
 void StreamingInferenceOrchestrator::flush() {
+    MarginMesh flush_mesh;
+    flush_mesh.vertices.reserve(4096);
+    flush_mesh.indices.reserve(12288);
     MarginClearanceReport report{};
     double infer_ms = 0.0;
     double mesh_ms = 0.0;
-    while (process_next_slab_sync(reusable_mesh_, report, infer_ms, mesh_ms)) {
+    while (process_next_slab_sync(flush_mesh, report, infer_ms, mesh_ms)) {
     }
 }
 
@@ -132,7 +137,8 @@ void StreamingInferenceOrchestrator::worker_loop() {
     double mesh_ms = 0.0;
 
     while (!stop_requested_.load()) {
-        bool ready = buffer_.wait_for_slab(current_y_, config_.patch_slices_y, config_.worker_poll_timeout);
+        const uint32_t wait_y = current_y_.load(std::memory_order_acquire);
+        bool ready = buffer_.wait_for_slab(wait_y, config_.patch_slices_y, config_.worker_poll_timeout);
 
         if (stop_requested_.load() && !ready) {
             break;
@@ -149,7 +155,7 @@ StreamingOrchestratorTelemetry StreamingInferenceOrchestrator::get_telemetry() c
     StreamingOrchestratorTelemetry t{};
     t.total_patches_processed = patches_processed_;
     t.total_margin_evaluations = margin_evaluations_;
-    t.current_processing_y = static_cast<float>(current_y_);
+    t.current_processing_y = static_cast<float>(current_y_.load(std::memory_order_acquire));
     t.is_worker_active = is_running_.load();
     if (patches_processed_ > 0) {
         t.mean_patch_inference_ms = sum_inference_ms_ / static_cast<double>(patches_processed_);

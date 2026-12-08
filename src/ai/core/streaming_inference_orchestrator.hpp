@@ -84,7 +84,8 @@ private:
     std::unique_ptr<MarchingCubesExtractor> marching_cubes_;
     std::unique_ptr<MarginClearanceCalculator> clearance_calc_;
 
-    uint32_t current_y_{0};
+    std::atomic<uint32_t> current_y_{0};
+    std::mutex slab_exec_mutex_;
 
     // Telemetry tracking
     mutable std::mutex telemetry_mutex_;

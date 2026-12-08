@@ -1,6 +1,11 @@
 # CMakeLists.txt for Test Suite
 project(SurgicalCoreTests CXX)
 
+# Keep <cassert> invariants active in verification suites even under Release (-DNDEBUG) builds
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
+    add_compile_options(-UNDEBUG)
+endif()
+
 add_executable(test_simulation test_simulation.cpp)
 target_link_libraries(test_simulation PRIVATE surgical_sim_core)
 
@@ -121,6 +126,53 @@ target_link_libraries(test_multimodal_e2e_profiles PRIVATE
     surgical_benchmark
 )
 
+# Phase 1A & 3A: Physical UDP 10GbE / Shared-Memory GMSL2 / 6-DoF Tracker Drivers & Staleness TTL Suite
+add_executable(test_phase1_3_rtl_and_physical_hal test_phase1_3_rtl_and_physical_hal.cpp)
+target_link_libraries(test_phase1_3_rtl_and_physical_hal PRIVATE
+    surgical_hal
+)
+
+# Phase 1B: Root-CA ONNX Guard, Persistent NVMe 524B WAL, RealtimeThreadGuard & SE(3) Closed-Loop Suite
+add_executable(test_phase1_crypto_wal_and_se3_rt test_phase1_crypto_wal_and_se3_rt.cpp)
+target_link_libraries(test_phase1_crypto_wal_and_se3_rt PRIVATE
+    surgical_benchmark
+    surgical_safety
+    surgical_ai
+    surgical_registration
+    surgical_ablation
+    surgical_reconstruction
+    surgical_hal
+)
+target_compile_definitions(test_phase1_crypto_wal_and_se3_rt PRIVATE
+    SURGICAL_CORE_TEST_ROOT_DIR="${SURGICAL_CORE_ROOT_DIR}"
+)
+
+# Phase 2: OpenSSL TLS 1.3 Mutual-TLS (:8443) Daemon, Live Streaming Cockpit MPR & DICOM Part 10 Suite
+add_executable(test_phase2_mtls_cockpit_and_dicom10 test_phase2_mtls_cockpit_and_dicom10.cpp)
+target_link_libraries(test_phase2_mtls_cockpit_and_dicom10 PRIVATE
+    surgical_appliance_daemon_lib
+    surgical_cockpit
+    surgical_clinical
+    surgical_renderer
+    surgical_benchmark
+    surgical_safety
+    surgical_ai
+    surgical_hal
+)
+target_compile_definitions(test_phase2_mtls_cockpit_and_dicom10 PRIVATE
+    SURGICAL_CORE_TEST_ROOT_DIR="${SURGICAL_CORE_ROOT_DIR}"
+)
+
+# Phase 4: ABI-Stable C99/C11 OEM SDK & 2,920-Input Adversarial Parser Fuzz Suite
+add_executable(test_phase4_c_abi_and_fuzz_parsers test_phase4_c_abi_and_fuzz_parsers.cpp)
+target_link_libraries(test_phase4_c_abi_and_fuzz_parsers PRIVATE
+    surgical_core_c_static
+    surgical_benchmark
+)
+target_compile_definitions(test_phase4_c_abi_and_fuzz_parsers PRIVATE
+    SURGICAL_CORE_TEST_ROOT_DIR="${SURGICAL_CORE_ROOT_DIR}"
+)
+
 add_test(NAME SimulationTestSuite COMMAND test_simulation)
 add_test(NAME VHALTestSuite COMMAND test_vhal)
 add_test(NAME ReconstructionTestSuite COMMAND test_reconstruction)
@@ -146,6 +198,21 @@ add_test(NAME ClinicalDataLayerTestSuite COMMAND test_clinical_data_layer)
 add_test(NAME GalvoFramePackerTestSuite COMMAND test_galvo_frame_packer)
 add_test(NAME MultimodalHalAnd524BTestSuite COMMAND test_multimodal_hal_and_524b)
 add_test(NAME MultimodalE2EProfilesTestSuite COMMAND test_multimodal_e2e_profiles)
+add_test(NAME Phase1_3RtlAndPhysicalHalTestSuite COMMAND test_phase1_3_rtl_and_physical_hal)
+add_test(NAME Phase1CryptoWalAndSe3RtTestSuite COMMAND test_phase1_crypto_wal_and_se3_rt)
+add_test(NAME Phase2MtlsCockpitAndDicom10TestSuite COMMAND test_phase2_mtls_cockpit_and_dicom10)
+add_test(NAME Phase4CAbiAndFuzzParsersTestSuite COMMAND test_phase4_c_abi_and_fuzz_parsers)
+
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(
+        NAME PythonOemSdkTestSuite
+        COMMAND ${CMAKE_COMMAND} -E env
+            "SURGICAL_CORE_C_LIB=$<TARGET_FILE:surgical_core_c_shared>"
+            "PYTHONPATH=${SURGICAL_CORE_ROOT_DIR}/python"
+            "${Python3_EXECUTABLE}" "${SURGICAL_CORE_ROOT_DIR}/python/tests/test_python_oem_sdk.py"
+    )
+endif()
 
 # Hardware SystemVerilog RTL Simulation Suites (Icarus Verilog -g2012 + vvp)
 find_program(IVERILOG_BIN NAMES iverilog PATHS /opt/homebrew/bin /usr/local/bin /usr/bin)
@@ -166,6 +233,7 @@ if(IVERILOG_BIN AND VVP_BIN)
         "${SC_RTL_DIR}/sc_safety_saf01.sv"
         "${SC_RTL_DIR}/sc_reg_axi_lite.sv"
         "${SC_RTL_DIR}/sc_fpga_top.sv"
+        "${SC_RTL_DIR}/sc_pcie_axi_bridge.sv"
     )
 
     add_custom_command(
@@ -186,10 +254,20 @@ if(IVERILOG_BIN AND VVP_BIN)
         VERBATIM
     )
 
+    add_custom_command(
+        OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/tb_sc_pcie_and_canfd.vvp"
+        COMMAND "${IVERILOG_BIN}" -g2012 -o "${CMAKE_CURRENT_BINARY_DIR}/tb_sc_pcie_and_canfd.vvp"
+                ${SC_RTL_MODULES} "${SC_RTL_DIR}/tb_sc_pcie_and_canfd.sv"
+        DEPENDS ${SC_RTL_MODULES} "${SC_RTL_DIR}/tb_sc_pcie_and_canfd.sv"
+        COMMENT "Compiling PCIe TLP Bridge, ISO 11898-1 CAN-FD & DAC/PWM RTL testbench (tb_sc_pcie_and_canfd.sv)"
+        VERBATIM
+    )
+
     add_custom_target(surgical_rtl_testbenches ALL
         DEPENDS
             "${CMAKE_CURRENT_BINARY_DIR}/tb_sc_fpga.vvp"
             "${CMAKE_CURRENT_BINARY_DIR}/tb_sc_multimodal_fpga.vvp"
+            "${CMAKE_CURRENT_BINARY_DIR}/tb_sc_pcie_and_canfd.vvp"
     )
 
     set(SC_RTL_QUOTED ${SC_RTL_MODULES})
@@ -204,6 +282,10 @@ if(IVERILOG_BIN AND VVP_BIN)
     add_test(
         NAME FpgaMultimodalRtlTestSuite
         COMMAND /bin/sh -c "\"${IVERILOG_BIN}\" -g2012 -o \"${CMAKE_CURRENT_BINARY_DIR}/tb_sc_multimodal_fpga.vvp\" ${SC_RTL_JOINED} \"${SC_RTL_DIR}/tb_sc_multimodal_fpga.sv\" && \"${VVP_BIN}\" \"${CMAKE_CURRENT_BINARY_DIR}/tb_sc_multimodal_fpga.vvp\""
+    )
+    add_test(
+        NAME FpgaPcieAndCanFdRtlTestSuite
+        COMMAND /bin/sh -c "\"${IVERILOG_BIN}\" -g2012 -o \"${CMAKE_CURRENT_BINARY_DIR}/tb_sc_pcie_and_canfd.vvp\" ${SC_RTL_JOINED} \"${SC_RTL_DIR}/tb_sc_pcie_and_canfd.sv\" && \"${VVP_BIN}\" \"${CMAKE_CURRENT_BINARY_DIR}/tb_sc_pcie_and_canfd.vvp\""
     )
 endif()
 

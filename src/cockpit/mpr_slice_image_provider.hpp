@@ -7,26 +7,27 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
 #include "cpu_renderer.hpp"
+#include "margin_clearance_calculator.hpp"
+#include "multimodal_sensor_twins.hpp"
+#include "onnx_inference_engine.hpp"
 #include "segmentation_types.hpp"
 #include "svo_volume.hpp"
 
 namespace SurgicalCore::Cockpit {
 
 /**
- * @brief Live 3D Multi-Planar Reconstruction (MPR) Qt Quick Image Provider (`image://mpr/<view>`).
+ * @brief Live Streaming 3D Multi-Planar Reconstruction (MPR) Qt Quick Image Provider (`image://mpr/<view>`).
  *
- * Backed by `SurgicalCore::Renderer::CPURenderer` operating over an active `64x64x64`
- * multi-modal phantom volume (`oct_laser_microablation`, `ultrasound_hifu_ablation`,
- * `fluorescence_robot_resection`, or `ivus_ecg_pulsed_field`), rendering:
- *  - `axial`      : XY En-Face cross-section with tumor margin & d_SDF safety-floor contours
- *  - `coronal`    : XZ Deep-Bed cross-section with tumor margin & d_SDF safety-floor contours
- *  - `sagittal`   : YZ Lateral cross-section with tumor margin & d_SDF safety-floor contours
- *  - `projection` : 3D Raymarched Depth-MIP / Iso-Surface projection with 3D AI MarginMesh & d_SDF floor
+ * Backed by `SurgicalCore::Renderer::CPURenderer` operating over a live streaming `64x64x64`
+ * multi-modal volume (`oct_laser_microablation`, `ultrasound_hifu_ablation`,
+ * `fluorescence_robot_resection`, `ivus_ecg_pulsed_field`, or an imported DICOM Part 10 3D volume),
+ * with optional real-time `ONNXInferenceEngine` 3D tumor probability & `d_SDF` iso-contour overlay.
  */
 class MprSliceImageProvider final : public QQuickImageProvider {
 public:
@@ -34,7 +35,7 @@ public:
     static constexpr float    kVoxelPitchUm = 15.625f; // 64 * 15.625 = 1000.0 um isotropic render cube
 
     explicit MprSliceImageProvider(const std::string& initial_profile = "oct_laser_microablation");
-    ~MprSliceImageProvider() override = default;
+    ~MprSliceImageProvider() override;
 
     void setActiveProfile(const std::string& profile_id);
     [[nodiscard]] std::string activeProfile() const;
@@ -42,6 +43,27 @@ public:
     void setSlicePositions(float axial_z_norm, float coronal_y_norm, float sagittal_x_norm);
     void setProjectionAngles(float rot_x_deg, float rot_y_deg);
     void setSafetyFloorBreached(bool breached);
+
+    /// Polls the next live volumetric sensor tick and dynamically updates all 3D MPR slices & contours.
+    bool advance_live_stream_frame();
+    bool advanceLiveStreamFrame() { return advance_live_stream_frame(); }
+
+    [[nodiscard]] uint64_t live_stream_frame_index() const noexcept {
+        return stream_frame_index_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] uint64_t liveStreamFrameIndex() const noexcept { return live_stream_frame_index(); }
+
+    /// Enables/disables real `ONNXInferenceEngine` (`micro_unet3d_64.onnx`) 3D tumor probability & SDF iso-contours.
+    bool set_onnx_inference_overlay_enabled(bool enabled, const std::string& onnx_model_path = {});
+    [[nodiscard]] bool is_onnx_inference_overlay_enabled() const noexcept {
+        return onnx_overlay_enabled_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] float last_onnx_min_sdf_um() const noexcept;
+    [[nodiscard]] double last_onnx_inference_ms() const noexcept;
+
+    /// Imports a standard DICOM Part 10 Explicit VR Little Endian 3D volume directly into the MPR engine.
+    bool load_dicom_part10_volume(const std::string& filepath);
+    [[nodiscard]] std::string loaded_dicom_patient_id() const;
 
     [[nodiscard]] uint64_t renderedFrameCount() const noexcept {
         return rendered_frames_.load(std::memory_order_relaxed);
@@ -51,9 +73,13 @@ public:
 
 private:
     void rebuildPhantomLocked(const std::string& profile_id);
+    void syncVolumeFromNormalizedLocked();
+    void refreshInferenceAndMeshLocked();
     void rebuildMarginMeshLocked();
+    bool runOnnxSegmentationLocked();
 
     [[nodiscard]] float sampleNormalizedLocked(int x, int y, int z) const noexcept;
+    [[nodiscard]] float sampleTumorProbabilityLocked(int x, int y, int z) const noexcept;
 
     void overlayPlanarContoursLocked(
         QImage& img,
@@ -69,9 +95,23 @@ private:
 
     mutable std::mutex mutex_;
     std::string active_profile_id_;
+    std::string loaded_dicom_patient_id_;
+    bool using_imported_dicom_{false};
+
+    std::unique_ptr<SurgicalCore::HAL::VirtualSensorTwinBase> active_twin_;
     SurgicalCore::Reconstruction::SVOVolume volume_;
+    std::vector<float> base_norm_voxels_;
     std::vector<float> raw_norm_voxels_;
     SurgicalCore::AI::MarginMesh margin_mesh_;
+
+    std::unique_ptr<SurgicalCore::AI::ONNXInferenceEngine> onnx_engine_;
+    std::unique_ptr<SurgicalCore::AI::MarginClearanceCalculator> clearance_calc_;
+    SurgicalCore::AI::VoxelProbabilityMap onnx_prob_map_;
+    std::vector<float> onnx_xyz_probs_;
+    bool onnx_probs_valid_{false};
+    float last_onnx_min_sdf_um_{0.0f};
+    double last_onnx_inference_ms_{0.0};
+
     SurgicalCore::Renderer::PseudocolorMode color_mode_{
         SurgicalCore::Renderer::PseudocolorMode::DIGITAL_HE
     };
@@ -83,6 +123,8 @@ private:
     float rot_y_deg_{-35.0f};
     bool  safety_floor_breached_{false};
 
+    std::atomic<bool> onnx_overlay_enabled_{false};
+    std::atomic<uint64_t> stream_frame_index_{0};
     std::atomic<uint64_t> rendered_frames_{0};
 };
 

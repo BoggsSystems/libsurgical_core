@@ -32,10 +32,4 @@ endif()
 add_executable(surgical_sim simulator_cli.cpp)
 target_link_libraries(surgical_sim PRIVATE surgical_sim_core)
 
-# Optional Python Bindings Target
-option(BUILD_PYTHON_BINDINGS "Build Python/pybind11 bindings for surgical_sim" OFF)
-if(BUILD_PYTHON_BINDINGS)
-    find_package(pybind11 REQUIRED)
-    pybind11_add_module(surgical_sim_py python_bindings.cpp)
-    target_link_libraries(surgical_sim_py PRIVATE surgical_sim_core)
-endif()
+# Note: Official Python SDK bindings reside in python/surgical_core (Phase 4 SDK)

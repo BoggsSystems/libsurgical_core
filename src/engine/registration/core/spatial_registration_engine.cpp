@@ -15,8 +15,9 @@ SpatialRegistrationEngine::SpatialRegistrationEngine()
         Point3D{-10.0f,  10.0f, 150.0f}
     });
 
+    detected_3d_scratch_.reserve(16);
     telemetry_.tracking_rate_hz = 120.0f;
-    telemetry_.tracking_error_um = 15.0f; // Baseline tracking accuracy
+    telemetry_.tracking_error_um = 0.0f;
 }
 
 void SpatialRegistrationEngine::set_reference_fiducials(const std::vector<Point3D>& fiducials_mm) {
@@ -42,14 +43,14 @@ bool SpatialRegistrationEngine::update_tracking_frame(const SurgicalCore::HAL::S
         auto matches = marker_detector_.match_stereo_markers(left_markers, right_markers);
 
         if (matches.size() >= 3) {
-            std::vector<Point3D> detected_3d;
-            detected_3d.reserve(matches.size());
+            detected_3d_scratch_.clear();
             for (const auto& match : matches) {
                 Point3D pt = triangulator_.triangulate_point(
                     match.first.center.u, match.first.center.v,
                     match.second.center.u, match.second.center.v);
-                detected_3d.push_back(pt);
+                detected_3d_scratch_.push_back(pt);
             }
+            const auto& detected_3d = detected_3d_scratch_;
 
             if (!is_initialized_ || reference_fiducials_.empty()) {
                 reference_fiducials_ = detected_3d;
@@ -88,7 +89,7 @@ bool SpatialRegistrationEngine::update_tracking_frame(const SurgicalCore::HAL::S
 
             deform_solver_.compute_deformation_field(reference_fiducials_, current_fiducials_);
             telemetry_.nonrigid_rmse_um = deform_solver_.get_residual_rmse_um();
-            telemetry_.tracking_error_um = telemetry_.nonrigid_rmse_um + 8.5f;
+            telemetry_.tracking_error_um = telemetry_.nonrigid_rmse_um;
 
             processed_from_images = true;
         }
@@ -114,10 +115,13 @@ bool SpatialRegistrationEngine::update_tracking_frame(const SurgicalCore::HAL::S
 
         last_tracking_pose_ = current_pose;
 
-        // 2. Update Live Fiducial Constellation with In-Vivo Respiration Simulation
-        float time_sec = static_cast<float>(frame.timestamp_ns) * 1e-9f;
-        float resp_phase = 2.0f * 3.14159265f * 0.20f * time_sec; // 0.20 Hz breathing wave
-        float resp_disp_z = 0.040f * std::sin(resp_phase); // 40 um respiratory excursion
+        // 2. Update Live Fiducial Constellation (synthetic respiration strictly gated behind simulation toggle)
+        float resp_disp_z = 0.0f;
+        if (synthetic_respiration_enabled_) {
+            const float time_sec = static_cast<float>(frame.timestamp_ns) * 1e-9f;
+            const float resp_phase = 2.0f * 3.14159265f * 0.20f * time_sec; // 0.20 Hz simulation wave
+            resp_disp_z = 0.040f * std::sin(resp_phase);                    // 40 um excursion
+        }
 
         for (size_t i = 0; i < reference_fiducials_.size(); ++i) {
             current_fiducials_[i] = reference_fiducials_[i] + current_pose;
@@ -133,8 +137,8 @@ bool SpatialRegistrationEngine::update_tracking_frame(const SurgicalCore::HAL::S
         deform_solver_.compute_deformation_field(reference_fiducials_, current_fiducials_);
         telemetry_.nonrigid_rmse_um = deform_solver_.get_residual_rmse_um();
 
-        // 5. Total Tracking Error
-        telemetry_.tracking_error_um = telemetry_.nonrigid_rmse_um + 8.5f;
+        // 5. True Measured Tracking Residual Error (no synthetic offset)
+        telemetry_.tracking_error_um = telemetry_.nonrigid_rmse_um;
     }
 
     // 6. Update Telemetry
@@ -193,8 +197,21 @@ HandEyeCalibrationResult SpatialRegistrationEngine::calibrate_hand_eye(
     auto res = hand_eye_calibrator_.solve_hand_eye(camera_motions, laser_motions);
     if (res.converged) {
         coord_transformer_.set_micro_to_macro_rigid(res.X);
+        world_to_actuator_transform_ = res.X.inverse_rigid();
     }
     return res;
+}
+
+Point3D SpatialRegistrationEngine::transform_sensor_to_actuator_se3(
+    const Point3D& sensor_pt_mm,
+    const Matrix4x4f& T_sensor_to_world,
+    Point3D* out_world_pt_mm) const noexcept
+{
+    const Point3D p_world = T_sensor_to_world.transform_point(sensor_pt_mm);
+    if (out_world_pt_mm != nullptr) {
+        *out_world_pt_mm = p_world;
+    }
+    return world_to_actuator_transform_.transform_point(p_world);
 }
 
 } // namespace SurgicalCore::Registration

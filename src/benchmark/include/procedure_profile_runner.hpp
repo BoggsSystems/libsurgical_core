@@ -94,6 +94,20 @@ struct SteadyStateBenchmarkMetrics {
     uint64_t blackbox_frames_recorded{0};
 };
 
+struct ClosedLoopKinematicsTelemetry {
+    std::array<float, 3>     target_centroid_sensor_mm{0.0f, 0.0f, 0.0f};
+    std::array<float, 3>     min_sdf_vector_sensor_um{0.0f, 0.0f, 0.0f};
+    std::array<float, 3>     target_world_mm{0.0f, 0.0f, 0.0f};
+    std::array<float, 3>     target_actuator_mm{0.0f, 0.0f, 0.0f};
+    std::array<float, 3>     clamped_actuator_mm{0.0f, 0.0f, 0.0f};
+    float                    registration_residual_um{0.0f};
+    float                    max_registration_error_um{75.0f};
+    bool                     registration_veto_triggered{false};
+    bool                     workspace_clamped{false};
+    HAL::ActuatorSetpoint    last_setpoint{};
+    HAL::PackedActuatorFrame last_packed_frame{};
+};
+
 enum class HazardScenario : uint8_t {
     SUPRATHRESHOLD_MOTION_OR_FORCE  = 0,
     ANATOMICAL_SDF_FLOOR_BREACH     = 1,
@@ -148,6 +162,25 @@ public:
 
     bool configure_and_arm(std::string& out_error);
 
+    /// Replaces a registered sensor slot driver (e.g., to drive live SE(3) T_sensor_to_world[16] frames).
+    bool replace_sensor_slot_driver(uint8_t slot_id, std::shared_ptr<HAL::ISensorDriver> driver);
+
+    /// Configures calibrated SE(3) T_world_to_actuator (row-major 4x4, translation in mm at [3],[7],[11]).
+    void set_world_to_actuator_transform(const std::array<float, 16>& T_world_to_actuator_row_major) noexcept;
+    [[nodiscard]] std::array<float, 16> get_world_to_actuator_transform() const noexcept;
+
+    /// Configures maximum allowed 3D registration residual before SAF-01 registration veto trips.
+    void set_max_registration_error_um(float max_error_um) noexcept;
+    void inject_registration_residual_um(float residual_um) noexcept;
+
+    /// Executes a single deterministic closed-loop tick (Sensor Ring -> 3D ONNX -> SE(3) Registration -> Trajectory/PHY -> 524B).
+    bool step_closed_loop_tick(
+        double* out_loop_ms = nullptr,
+        double* out_onnx_ms = nullptr,
+        int32_t* out_min_sdf_um = nullptr);
+
+    [[nodiscard]] ClosedLoopKinematicsTelemetry last_kinematics_telemetry() const noexcept;
+
     [[nodiscard]] SteadyStateBenchmarkMetrics run_steady_state_benchmark(uint32_t frame_count = 25);
     [[nodiscard]] HazardVerificationResult run_hazard_scenario(HazardScenario scenario);
 
@@ -168,6 +201,13 @@ private:
     bool rearm_bar0_nominal();
     bool execute_single_closed_loop_tick(double& out_loop_ms, double& out_onnx_ms, int32_t& out_min_sdf_um);
     [[nodiscard]] HAL::ActuatorSetpoint build_nominal_setpoint(uint32_t tick_idx, bool gate_open) const noexcept;
+    [[nodiscard]] HAL::ActuatorSetpoint compute_se3_closed_loop_setpoint(
+        const std::array<float, 3>& target_actuator_mm,
+        bool gate_open,
+        bool has_positive_margin,
+        bool ecg_window_ok,
+        std::array<float, 3>& out_clamped_mm,
+        bool& out_was_clamped) noexcept;
 };
 
 } // namespace SurgicalCore::Benchmark

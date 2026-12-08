@@ -9,7 +9,10 @@
 
 module sc_actuator_demux
     import sc_pkg::*;
-(
+#(
+    parameter int unsigned PIEZO_SPI_HALF_BIT_P = 1,
+    parameter logic [15:0] FLUIDICS_PWM_MAX_P   = 16'hFFFF
+) (
     input  logic        clk,
     input  logic        rst_n,
 
@@ -52,11 +55,14 @@ module sc_actuator_demux
     output logic [15:0] canfd_ch_b_o,
     output logic [15:0] canfd_ch_c_o,
 
-    // PHY 3: Piezo DAC direct register outputs
+    // PHY 3: Piezo DAC direct register outputs + 24-bit 3-ch SPI DAC serializer
     output logic        piezo_gate_o,
     output logic [15:0] piezo_dac_a_o,
     output logic [15:0] piezo_dac_b_o,
     output logic [15:0] piezo_dac_c_o,
+    output logic        piezo_dac_sclk_o,
+    output logic        piezo_dac_sync_n_o,
+    output logic        piezo_dac_sdin_o,
 
     // PHY 4: IRE High-Voltage Pulser
     output logic        ire_start_o,
@@ -65,11 +71,14 @@ module sc_actuator_demux
     output logic [15:0] ire_ch_b_o,
     output logic [15:0] ire_ch_c_o,
 
-    // PHY 5: Fluidics PWM direct register outputs
+    // PHY 5: Fluidics PWM direct register outputs + 16-bit hardware PWM pins
     output logic        fluidics_gate_o,
     output logic [15:0] fluidics_pwm_a_o,
     output logic [15:0] fluidics_pwm_b_o,
-    output logic [15:0] fluidics_pwm_c_o
+    output logic [15:0] fluidics_pwm_c_o,
+    output logic        fluidics_pwm_pin_a_o,
+    output logic        fluidics_pwm_pin_b_o,
+    output logic        fluidics_pwm_pin_c_o
 );
 
     logic [3:0]  frame_phy_id;
@@ -84,6 +93,20 @@ module sc_actuator_demux
     logic        piezo_gate_reg;
     logic        fluidics_gate_reg;
 
+    // PHY 3: 3-channel 24-bit SPI DAC serializer (AD5686R / DAC8564 protocol: {cmd[7:0], data[15:0]})
+    logic        piezo_spi_active;
+    logic        piezo_spi_gap;
+    logic        piezo_sclk_phase;
+    logic [1:0]  piezo_ch_idx;
+    logic [4:0]  piezo_bit_idx;
+    logic [15:0] piezo_clk_div;
+    logic [23:0] piezo_shift_reg;
+    logic [15:0] piezo_lat_b;
+    logic [15:0] piezo_lat_c;
+
+    // PHY 5: 16-bit hardware PWM free-running counter & comparators
+    logic [15:0] fluidics_pwm_cnt;
+
     assign frame_phy_id    = fifo_data_i[56:53];
     assign frame_submode   = fifo_data_i[52:50];
     assign frame_gate      = fifo_data_i[48];
@@ -97,10 +120,21 @@ module sc_actuator_demux
     assign ire_pulse_attempt_o = pacer_attempt_i && !parity_mismatch &&
                                  active_phy_mask_i[4] && (frame_phy_id == PHY_IRE_HV) && frame_gate;
 
-    // Combinational safety blanking (<10 ns) on direct gate outputs
-    assign laser_gate_o    = xy2_gate_reg      && actuation_allow_i;
-    assign piezo_gate_o    = piezo_gate_reg    && actuation_allow_i;
-    assign fluidics_gate_o = fluidics_gate_reg && actuation_allow_i;
+    // Combinational safety blanking (<10 ns) on direct gate outputs, SPI DAC, and PWM pins
+    assign laser_gate_o         = xy2_gate_reg      && actuation_allow_i;
+    assign piezo_gate_o         = piezo_gate_reg    && actuation_allow_i;
+    assign fluidics_gate_o      = fluidics_gate_reg && actuation_allow_i;
+
+    assign piezo_dac_sync_n_o   = (piezo_spi_active && !piezo_spi_gap && interlock_ok_i && arm_req_i) ? 1'b0 : 1'b1;
+    assign piezo_dac_sclk_o     = (piezo_spi_active && !piezo_spi_gap && interlock_ok_i && arm_req_i) ? piezo_sclk_phase : 1'b0;
+    assign piezo_dac_sdin_o     = (piezo_spi_active && !piezo_spi_gap && interlock_ok_i && arm_req_i) ? piezo_shift_reg[23] : 1'b0;
+
+    assign fluidics_pwm_pin_a_o = fluidics_gate_o && (fluidics_pwm_a_o != 16'd0) &&
+                                  ((fluidics_pwm_a_o >= FLUIDICS_PWM_MAX_P) || (fluidics_pwm_cnt < fluidics_pwm_a_o));
+    assign fluidics_pwm_pin_b_o = fluidics_gate_o && (fluidics_pwm_b_o != 16'd0) &&
+                                  ((fluidics_pwm_b_o >= FLUIDICS_PWM_MAX_P) || (fluidics_pwm_cnt < fluidics_pwm_b_o));
+    assign fluidics_pwm_pin_c_o = fluidics_gate_o && (fluidics_pwm_c_o != 16'd0) &&
+                                  ((fluidics_pwm_c_o >= FLUIDICS_PWM_MAX_P) || (fluidics_pwm_cnt < fluidics_pwm_c_o));
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -128,6 +162,15 @@ module sc_actuator_demux
             piezo_dac_a_o     <= 16'd0;
             piezo_dac_b_o     <= 16'd0;
             piezo_dac_c_o     <= 16'd0;
+            piezo_spi_active  <= 1'b0;
+            piezo_spi_gap     <= 1'b0;
+            piezo_sclk_phase  <= 1'b0;
+            piezo_ch_idx      <= 2'd0;
+            piezo_bit_idx     <= 5'd0;
+            piezo_clk_div     <= 16'd0;
+            piezo_shift_reg   <= 24'd0;
+            piezo_lat_b       <= 16'd0;
+            piezo_lat_c       <= 16'd0;
 
             ire_start_o       <= 1'b0;
             ire_gate_o        <= 1'b0;
@@ -139,11 +182,57 @@ module sc_actuator_demux
             fluidics_pwm_a_o  <= 16'd0;
             fluidics_pwm_b_o  <= 16'd0;
             fluidics_pwm_c_o  <= 16'd0;
+            fluidics_pwm_cnt  <= 16'd0;
         end else begin
             xy2_start_o   <= 1'b0;
             hifu_start_o  <= 1'b0;
             canfd_start_o <= 1'b0;
             ire_start_o   <= 1'b0;
+
+            // Free-running 16-bit PWM counter for PHY 5
+            if (fluidics_pwm_cnt >= FLUIDICS_PWM_MAX_P) begin
+                fluidics_pwm_cnt <= 16'd0;
+            end else begin
+                fluidics_pwm_cnt <= fluidics_pwm_cnt + 16'd1;
+            end
+
+            // PHY 3 24-bit SPI DAC serializer progression
+            if (!interlock_ok_i || !arm_req_i) begin
+                piezo_spi_active <= 1'b0;
+                piezo_spi_gap    <= 1'b0;
+                piezo_sclk_phase <= 1'b0;
+            end else if (piezo_spi_active) begin
+                if (piezo_clk_div >= (PIEZO_SPI_HALF_BIT_P[15:0] - 16'd1)) begin
+                    piezo_clk_div <= 16'd0;
+                    if (piezo_spi_gap) begin
+                        piezo_spi_gap    <= 1'b0;
+                        piezo_sclk_phase <= 1'b0;
+                        piezo_bit_idx    <= 5'd23;
+                        if (piezo_ch_idx == 2'd1) begin
+                            piezo_shift_reg <= {8'h32, piezo_lat_b};
+                        end else begin
+                            piezo_shift_reg <= {8'h34, piezo_lat_c};
+                        end
+                    end else if (piezo_sclk_phase == 1'b0) begin
+                        piezo_sclk_phase <= 1'b1; // Rising edge: SDIN stable
+                    end else begin
+                        piezo_sclk_phase <= 1'b0; // Falling edge: DAC latches bit, advance
+                        if (piezo_bit_idx == 5'd0) begin
+                            if (piezo_ch_idx == 2'd2) begin
+                                piezo_spi_active <= 1'b0;
+                            end else begin
+                                piezo_ch_idx  <= piezo_ch_idx + 2'd1;
+                                piezo_spi_gap <= 1'b1;
+                            end
+                        end else begin
+                            piezo_bit_idx   <= piezo_bit_idx - 5'd1;
+                            piezo_shift_reg <= {piezo_shift_reg[22:0], 1'b0};
+                        end
+                    end
+                end else begin
+                    piezo_clk_div <= piezo_clk_div + 16'd1;
+                end
+            end
 
             if (!interlock_ok_i || !arm_req_i) begin
                 xy2_gate_reg      <= 1'b0;
@@ -183,10 +272,20 @@ module sc_actuator_demux
                     end
                     PHY_PIEZO_DAC: begin
                         if (active_phy_mask_i[3]) begin
-                            piezo_gate_reg <= frame_gate;
-                            piezo_dac_a_o  <= frame_ch_a;
-                            piezo_dac_b_o  <= frame_ch_b;
-                            piezo_dac_c_o  <= frame_ch_c;
+                            piezo_gate_reg   <= frame_gate;
+                            piezo_dac_a_o    <= frame_ch_a;
+                            piezo_dac_b_o    <= frame_ch_b;
+                            piezo_dac_c_o    <= frame_ch_c;
+                            // Launch 3x 24-bit SPI DAC burst ({cmd_addr[7:0], data[15:0]})
+                            piezo_spi_active <= 1'b1;
+                            piezo_spi_gap    <= 1'b0;
+                            piezo_sclk_phase <= 1'b0;
+                            piezo_ch_idx     <= 2'd0;
+                            piezo_bit_idx    <= 5'd23;
+                            piezo_clk_div    <= 16'd0;
+                            piezo_shift_reg  <= {8'h31, frame_ch_a};
+                            piezo_lat_b      <= frame_ch_b;
+                            piezo_lat_c      <= frame_ch_c;
                         end
                     end
                     PHY_IRE_HV: begin

@@ -7,7 +7,9 @@
 
 module sc_safety_saf01
     import sc_pkg::*;
-(
+#(
+    parameter int unsigned SHUTTER_MAX_CYCLES_P = SHUTTER_MAX_CYCLES
+) (
     input  logic             clk,
     input  logic             rst_n,
 
@@ -64,7 +66,7 @@ module sc_safety_saf01
         if (!estop_closed_ok_i) begin
             any_hw_fault = 1'b1;
             next_cause   = CAUSE_E_STOP_BUTTON;
-        end else if (shutter_stuck_open) begin
+        end else if (shutter_stuck_open && !(reset_interlock_i && shutter_closed_sensor_i)) begin
             any_hw_fault = 1'b1;
             next_cause   = CAUSE_SHUTTER_STUCK_OPEN;
         end else if (!brake_locked_ok_i || (motion_disp_um_i > active_motion_limit_um)) begin
@@ -109,7 +111,7 @@ module sc_safety_saf01
         end else begin
             // Stage 2 Mechanical Shutter Blade Transit Monitor (<= 6.0 ms max drop time)
             if (!shutter_24v_en_o && !shutter_closed_sensor_i) begin
-                if (shutter_transit_cnt < SHUTTER_MAX_CYCLES) begin
+                if (shutter_transit_cnt < SHUTTER_MAX_CYCLES_P) begin
                     shutter_transit_cnt <= shutter_transit_cnt + 32'd1;
                 end else begin
                     shutter_stuck_open <= 1'b1;

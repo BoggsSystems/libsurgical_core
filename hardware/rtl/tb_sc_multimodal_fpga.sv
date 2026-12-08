@@ -13,9 +13,10 @@
 module tb_sc_multimodal_fpga;
     import sc_pkg::*;
 
-    localparam int unsigned SIM_PACER_CYCLES    = 260;
-    localparam int unsigned SIM_XY2_HALF_BIT    = 2;
-    localparam int unsigned SIM_WATCHDOG_CYCLES = 20000;
+    localparam int unsigned SIM_PACER_CYCLES       = 260;
+    localparam int unsigned SIM_XY2_HALF_BIT       = 2;
+    localparam int unsigned SIM_WATCHDOG_CYCLES    = 20000;
+    localparam int unsigned SIM_SHUTTER_MAX_CYCLES = 120;
 
     logic        clk = 1'b0;
     logic        rst_n = 1'b0;
@@ -54,6 +55,11 @@ module tb_sc_multimodal_fpga;
     logic        laser_gate;
     logic [15:0] laser_power_dac;
     logic        shutter_24v_en;
+    logic        aiming_beam_en;
+    logic        force_shutter_stuck_open = 1'b0;
+    logic        shutter_closed_sensor;
+
+    assign shutter_closed_sensor = force_shutter_stuck_open ? 1'b0 : !shutter_24v_en;
 
     logic        hifu_spi_cs_n;
     logic        hifu_spi_sclk;
@@ -69,6 +75,9 @@ module tb_sc_multimodal_fpga;
     logic [15:0] piezo_dac_a;
     logic [15:0] piezo_dac_b;
     logic [15:0] piezo_dac_c;
+    logic        piezo_dac_sclk;
+    logic        piezo_dac_sync_n;
+    logic        piezo_dac_sdin;
 
     logic        ire_hv_pulse;
     logic [15:0] ire_electrode_mask;
@@ -78,15 +87,22 @@ module tb_sc_multimodal_fpga;
     logic [15:0] fluidics_pwm_a;
     logic [15:0] fluidics_pwm_b;
     logic [15:0] fluidics_pwm_c;
+    logic        fluidics_pwm_pin_a;
+    logic        fluidics_pwm_pin_b;
+    logic        fluidics_pwm_pin_c;
+    logic        saf01_fault_latched;
 
     always #5 clk = ~clk; // 100 MHz (10 ns period)
 
     sc_fpga_top #(
-        .PACER_CYCLES_P     (SIM_PACER_CYCLES),
-        .XY2_HALF_BIT_P     (SIM_XY2_HALF_BIT),
-        .WATCHDOG_CYCLES_P  (SIM_WATCHDOG_CYCLES),
-        .HIFU_HALF_BIT_P    (2),
-        .CANFD_BIT_CYCLES_P (2)
+        .PACER_CYCLES_P       (SIM_PACER_CYCLES),
+        .XY2_HALF_BIT_P       (SIM_XY2_HALF_BIT),
+        .WATCHDOG_CYCLES_P    (SIM_WATCHDOG_CYCLES),
+        .SHUTTER_MAX_CYCLES_P (SIM_SHUTTER_MAX_CYCLES),
+        .HIFU_HALF_BIT_P      (2),
+        .CANFD_BIT_CYCLES_P   (2),
+        .PIEZO_SPI_HALF_BIT_P (1),
+        .FLUIDICS_PWM_MAX_P   (16'd64)
     ) dut (
         .clk                       (clk),
         .rst_n                     (rst_n),
@@ -111,6 +127,7 @@ module tb_sc_multimodal_fpga;
         .brake_locked_ok_i         (brake_locked_ok),
         .fiber_ok_i                (fiber_ok),
         .foot_pedal_i              (foot_pedal),
+        .shutter_closed_sensor_i   (shutter_closed_sensor),
         .xy2_sendclk_o             (xy2_sendclk),
         .xy2_sync_o                (xy2_sync),
         .xy2_chx_o                 (xy2_chx),
@@ -119,6 +136,7 @@ module tb_sc_multimodal_fpga;
         .laser_gate_o              (laser_gate),
         .laser_power_dac_o         (laser_power_dac),
         .shutter_24v_en_o          (shutter_24v_en),
+        .aiming_beam_en_o          (aiming_beam_en),
         .ecg_rwave_ok_i            (ecg_rwave_ok),
         .hifu_spi_cs_n_o           (hifu_spi_cs_n),
         .hifu_spi_sclk_o           (hifu_spi_sclk),
@@ -132,13 +150,20 @@ module tb_sc_multimodal_fpga;
         .piezo_dac_a_o             (piezo_dac_a),
         .piezo_dac_b_o             (piezo_dac_b),
         .piezo_dac_c_o             (piezo_dac_c),
+        .piezo_dac_sclk_o          (piezo_dac_sclk),
+        .piezo_dac_sync_n_o        (piezo_dac_sync_n),
+        .piezo_dac_sdin_o          (piezo_dac_sdin),
         .ire_hv_pulse_o            (ire_hv_pulse),
         .ire_electrode_mask_o      (ire_electrode_mask),
         .ire_hv_dac_o              (ire_hv_dac),
         .fluidics_gate_o           (fluidics_gate),
         .fluidics_pwm_a_o          (fluidics_pwm_a),
         .fluidics_pwm_b_o          (fluidics_pwm_b),
-        .fluidics_pwm_c_o          (fluidics_pwm_c)
+        .fluidics_pwm_c_o          (fluidics_pwm_c),
+        .fluidics_pwm_pin_a_o      (fluidics_pwm_pin_a),
+        .fluidics_pwm_pin_b_o      (fluidics_pwm_pin_b),
+        .fluidics_pwm_pin_c_o      (fluidics_pwm_pin_c),
+        .saf01_fault_latched_o     (saf01_fault_latched)
     );
 
     // Stray pulse detector (enabled during negative safety fault tests)
@@ -242,6 +267,33 @@ module tb_sc_multimodal_fpga;
             $display("FAIL: Default REG_ACTIVE_PHY_MASK = 0x%08x", rd_val);
             $fatal(1);
         end
+
+        // 1b. Verify BAR0 0x050-0x074 reset defaults & R/W parity with VirtualFPGABus
+        axi_read(REG_PNEUMATIC_CH0_MMHG, rd_val);
+        if (rd_val !== 32'd260) $fatal(1, "FAIL: REG_PNEUMATIC_CH0_MMHG default = %0d", rd_val);
+        axi_read(REG_PNEUMATIC_CH1_MMHG, rd_val);
+        if (rd_val !== 32'd252) $fatal(1, "FAIL: REG_PNEUMATIC_CH1_MMHG default = %0d", rd_val);
+        axi_read(REG_PNEUMATIC_CH2_MMHG, rd_val);
+        if (rd_val !== 32'd248) $fatal(1, "FAIL: REG_PNEUMATIC_CH2_MMHG default = %0d", rd_val);
+        axi_read(REG_PNEUMATIC_CH3_MMHG, rd_val);
+        if (rd_val !== 32'd256) $fatal(1, "FAIL: REG_PNEUMATIC_CH3_MMHG default = %0d", rd_val);
+        axi_read(REG_DRY_PURGE_MLPM, rd_val);
+        if (rd_val !== 32'd1400) $fatal(1, "FAIL: REG_DRY_PURGE_MLPM default = %0d", rd_val);
+        axi_read(REG_MANIFOLD_VENT_ALLOW, rd_val);
+        if (rd_val !== 32'd1) $fatal(1, "FAIL: REG_MANIFOLD_VENT_ALLOW default = %0d", rd_val);
+
+        axi_write(REG_STAGE_TILE_X_UM, 32'hFFFF_FF9C); // -100 um
+        axi_write(REG_STAGE_TILE_Y_UM, 32'd250);
+        axi_write(REG_AIMING_BEAM_XY,  32'h012C_0064);
+        axi_write(REG_AIMING_BEAM_CTRL, 32'd1);
+        axi_read(REG_AIMING_BEAM_CTRL, rd_val);
+        if (rd_val !== 32'd1 || !aiming_beam_en) $fatal(1, "FAIL: REG_AIMING_BEAM_CTRL did not enable while AOM blanked");
+        axi_read(REG_STAGE_TILE_X_UM, rd_val);
+        if (rd_val !== 32'hFFFF_FF9C) $fatal(1, "FAIL: REG_STAGE_TILE_X_UM readback");
+        axi_read(REG_STAGE_TILE_Y_UM, rd_val);
+        if (rd_val !== 32'd250) $fatal(1, "FAIL: REG_STAGE_TILE_Y_UM readback");
+        axi_read(REG_AIMING_BEAM_XY, rd_val);
+        if (rd_val !== 32'h012C_0064) $fatal(1, "FAIL: REG_AIMING_BEAM_XY readback");
 
         // Enable strict 64-bit frame even-parity checking + all 6 PHYs, and program fast 210-cycle pacer
         axi_write(REG_ACTIVE_PHY_MASK, 32'h8000_003F);
@@ -415,6 +467,53 @@ module tb_sc_multimodal_fpga;
         axi_read(REG_INTERLOCK_CAUSE, rd_val);
         if (rd_val !== 32'd10) begin // CAUSE_FIFO_UNDERRUN
             $display("FAIL: Expected CAUSE_FIFO_UNDERRUN (10), got %0d", rd_val);
+            $fatal(1);
+        end
+
+        // 10. Top-Level Stuck-Open Mechanical Shutter Hazard Test (CAUSE_SHUTTER_STUCK_OPEN = 7, <10 ns cutoff)
+        axi_write(REG_ACTIVE_PHY_MASK, 32'h8000_003F); // Disable underrun check for shutter drop test
+        axi_write(REG_SYSTEM_CONTROL, 32'h0000_0000);  // Disarm (shutter_24v_en -> 0)
+        axi_write(REG_WATCHDOG_HEARTBEAT, 32'd5);
+        axi_write(REG_SYSTEM_CONTROL, 32'h0000_0004);  // Clear underrun fault while shutter_closed_sensor == 1
+        axi_read(REG_INTERLOCK_CAUSE, rd_val);
+        if (rd_val !== 32'd0) $fatal(1, "FAIL: Could not clear interlock before shutter stuck-open test");
+
+        // Arm shutter (shutter_24v_en = 1, blade opens -> shutter_closed_sensor = 0), then jam blade open!
+        axi_write(REG_SYSTEM_CONTROL, 32'h0000_000B); // Arm + LaserEn + ParityEn
+        if (!shutter_24v_en) $fatal(1, "FAIL: Expected shutter_24v_en=1 when armed");
+        force_shutter_stuck_open = 1'b1;
+        // Command disarm/drop of 24V shutter coil while physical optosensor stays jammed open (0)
+        axi_write(REG_SYSTEM_CONTROL, 32'h0000_0008); // Drop Arm/LaserEn -> shutter_24v_en = 0, sensor stuck at 0
+
+        // Wait exact transit ceiling until u_safety.shutter_stuck_open trips, then verify <10 ns (1 ns) cutoff!
+        wait (dut.u_safety.shutter_stuck_open === 1'b1);
+        #1; // 1 ns (< 10 ns requirement!)
+        if (dut.interlock_ok !== 1'b0 || saf01_fault_latched !== 1'b1 ||
+            laser_gate !== 1'b0 || shutter_24v_en !== 1'b0 || robot_brake_release_24v !== 1'b0) begin
+            $display("FAIL: CAUSE_SHUTTER_STUCK_OPEN did not trip interlock_ok/fault within <10 ns!");
+            $fatal(1);
+        end
+        @(posedge clk);
+        axi_read(REG_INTERLOCK_CAUSE, rd_val);
+        if (rd_val !== 32'd7) begin // CAUSE_SHUTTER_STUCK_OPEN
+            $display("FAIL: Expected CAUSE_SHUTTER_STUCK_OPEN (7), got %0d", rd_val);
+            $fatal(1);
+        end
+        // Verify reset_interlock is hardware-blocked while blade remains jammed open
+        axi_write(REG_WATCHDOG_HEARTBEAT, 32'd6);
+        axi_write(REG_SYSTEM_CONTROL, 32'h0000_0004);
+        axi_read(REG_INTERLOCK_CAUSE, rd_val);
+        if (rd_val !== 32'd7) begin
+            $display("FAIL: Reset interlock erroneously cleared while shutter remained stuck open!");
+            $fatal(1);
+        end
+        // Release jammed blade and verify clean recovery
+        force_shutter_stuck_open = 1'b0;
+        @(posedge clk);
+        axi_write(REG_SYSTEM_CONTROL, 32'h0000_0004);
+        axi_read(REG_INTERLOCK_CAUSE, rd_val);
+        if (rd_val !== 32'd0) begin
+            $display("FAIL: Interlock did not recover after shutter blade closed!");
             $fatal(1);
         end
 

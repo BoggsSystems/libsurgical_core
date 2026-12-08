@@ -14,6 +14,7 @@ add_library(surgical_safety STATIC
     core/iec62304_state_machine.cpp
     core/fault_injection_harness.cpp
     core/blackbox_524b_recorder.cpp
+    core/realtime_thread_guard.cpp
 )
 
 target_include_directories(surgical_safety PUBLIC

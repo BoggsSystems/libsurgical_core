@@ -10,6 +10,11 @@ if(Qt6_FOUND)
     set(CMAKE_AUTORCC ON)
 endif()
 
+if(APPLE AND EXISTS "/opt/homebrew/opt/openssl")
+    list(PREPEND CMAKE_PREFIX_PATH "/opt/homebrew/opt/openssl")
+endif()
+find_package(OpenSSL REQUIRED)
+
 set(COCKPIT_LIB_SOURCES
     services/viewport_sync_service.cpp
     services/margin_edit_service.cpp
@@ -34,6 +39,10 @@ if(Qt6_FOUND)
 endif()
 
 add_library(surgical_cockpit STATIC ${COCKPIT_LIB_SOURCES})
+
+target_compile_definitions(surgical_cockpit PRIVATE
+    SURGICAL_CORE_ROOT_DIR_STR="${SURGICAL_CORE_ROOT_DIR}"
+)
 
 target_include_directories(surgical_cockpit PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -136,6 +145,8 @@ if(Qt6_FOUND)
         surgical_renderer
         surgical_ai
         surgical_hal
+        OpenSSL::SSL
+        OpenSSL::Crypto
         Qt6::Core
         Qt6::Gui
         Qt6::Quick

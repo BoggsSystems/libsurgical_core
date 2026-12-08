@@ -38,6 +38,7 @@ public:
     void set_brake_locked_ok(bool locked_ok);
     void set_fiber_ok(bool intact);
     void set_foot_pedal(bool pressed);
+    void set_simulated_shutter_stuck(bool stuck) override;
     void set_ecg_rwave_window_ok(bool ok) override;
     [[nodiscard]] bool get_ecg_rwave_window_ok() const override;
 
@@ -47,6 +48,7 @@ public:
 private:
     std::unique_ptr<Vsc_fpga_top> top_;
     mutable uint64_t cycle_count_{0};
+    bool simulated_shutter_stuck_{false};
 
     void tick_posedge_negedge();
 };

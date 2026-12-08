@@ -60,12 +60,13 @@ enum class ComputeBackendMode : uint8_t {
 
 // Vulkan Physical & Logical Device Information
 struct VulkanDeviceInfo {
-    char device_name[256]{"SIMD Compute Emulation Device"};
-    uint32_t vendor_id{0x10DE}; // Default NVIDIA / Apple / Host
+    char device_name[256]{"Portable CPU-SIMD Tile Compute Fallback (No Native VkDevice Linked)"};
+    uint32_t vendor_id{0x1000}; // Portable CPU-SIMD Fallback Vendor ID
     uint32_t device_id{0x0001};
     uint32_t driver_version{1};
-    uint32_t api_version{0x00403000}; // Vulkan 1.3
+    uint32_t api_version{0x00403000}; // Vulkan 1.3 Compute Layout Target
     ComputeBackendMode backend_mode{ComputeBackendMode::HEADLESS_SIMD_FALLBACK};
+    bool is_native_vulkan_linked{false};
     bool timeline_semaphore_supported{true};
     bool push_descriptors_supported{true};
     uint32_t max_compute_workgroup_size[3]{1024, 1024, 64};

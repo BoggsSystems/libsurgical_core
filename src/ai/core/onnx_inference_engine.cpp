@@ -14,6 +14,7 @@
 namespace SurgicalCore::AI {
 
 struct ONNXInferenceEngine::Impl {
+    std::shared_ptr<const std::vector<uint8_t>> pinned_model_buffer;
 #if defined(SURGICAL_CORE_HAS_ONNXRUNTIME)
     Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "SurgicalCoreONNX"};
     Ort::SessionOptions session_options;
@@ -28,6 +29,74 @@ struct ONNXInferenceEngine::Impl {
     std::vector<int64_t> model_input_shape;
     std::vector<int64_t> input_shape{1, 1, 512, 512};
     std::vector<int64_t> output_shape{1, 1, 512, 512};
+
+    void configure_session_options(const ModelConfig& cfg) {
+        session_options = Ort::SessionOptions();
+#if defined(__APPLE__)
+        // macOS Apple Silicon: 2 P-core threads cuts 64x64x64 Conv3d latency in half (~4 ms) without E-core spill
+        session_options.SetIntraOpNumThreads(2);
+#else
+        // Linux: 2 intra-op threads with busy-spin disabled prevents vCPU/RT-throttler starvation
+        session_options.SetIntraOpNumThreads(2);
+        session_options.AddConfigEntry("session.intra_op.allow_spinning", "0");
+#endif
+        session_options.SetInterOpNumThreads(1);
+        session_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+
+#if defined(SURGICAL_CORE_ENABLE_TENSORRT)
+        try {
+            OrtTensorRTProviderOptions trt_opts{};
+            trt_opts.device_id = 0;
+            trt_opts.trt_fp16_enable = (cfg.precision == Precision::FP16) ? 1 : 0;
+            trt_opts.trt_int8_enable = (cfg.precision == Precision::INT8) ? 1 : 0;
+            session_options.AppendExecutionProvider_TensorRT(trt_opts);
+        } catch (...) {
+            // Fall through to CUDA or ORT CPU Execution Provider if TensorRT EP library is absent
+        }
+        try {
+            OrtCUDAProviderOptions cuda_opts{};
+            cuda_opts.device_id = 0;
+            session_options.AppendExecutionProvider_CUDA(cuda_opts);
+        } catch (...) {
+            // Fall through to ORT CPU Execution Provider when no CUDA GPU is attached
+        }
+#else
+        (void)cfg;
+#endif
+    }
+
+    void introspect_session() {
+        Ort::AllocatorWithDefaultOptions allocator;
+        const size_t num_inputs = session->GetInputCount();
+        const size_t num_outputs = session->GetOutputCount();
+
+        input_names_storage.clear();
+        input_names.clear();
+        for (size_t i = 0; i < num_inputs; ++i) {
+            auto name_ptr = session->GetInputNameAllocated(i, allocator);
+            input_names_storage.emplace_back(name_ptr.get());
+        }
+        for (const auto& s : input_names_storage) {
+            input_names.push_back(s.c_str());
+        }
+
+        output_names_storage.clear();
+        output_names.clear();
+        for (size_t i = 0; i < num_outputs; ++i) {
+            auto name_ptr = session->GetOutputNameAllocated(i, allocator);
+            output_names_storage.emplace_back(name_ptr.get());
+        }
+        for (const auto& s : output_names_storage) {
+            output_names.push_back(s.c_str());
+        }
+
+        if (num_inputs > 0) {
+            auto type_info = session->GetInputTypeInfo(0);
+            auto tensor_info = type_info.GetTensorTypeAndShapeInfo();
+            model_input_shape = tensor_info.GetShape();
+            model_input_rank = model_input_shape.size();
+        }
+    }
 #endif
 };
 
@@ -41,7 +110,7 @@ ONNXInferenceEngine::~ONNXInferenceEngine() = default;
 bool ONNXInferenceEngine::configure(const ModelConfig& config) {
     config_ = config;
     if (config_.model_file_path.empty()) {
-        config_.model_file_path = "models/swinunetr_margin_v1.onnx";
+        config_.model_file_path = "models/micro_unet3d_64.onnx";
     }
 
     mesh_extractor_ = std::make_unique<MarchingCubesExtractor>(config_.probability_threshold);
@@ -51,12 +120,68 @@ bool ONNXInferenceEngine::configure(const ModelConfig& config) {
     return initialize_session();
 }
 
+bool ONNXInferenceEngine::initialize_from_verified_buffer(
+    std::shared_ptr<const std::vector<uint8_t>> verified_bytes)
+{
+    is_model_loaded_ = false;
+    is_hardware_accelerated_ = false;
+#if defined(SURGICAL_CORE_HAS_ONNXRUNTIME)
+    pimpl_->session.reset();
+#endif
+    pimpl_->pinned_model_buffer.reset();
+
+    if (!verified_bytes || verified_bytes->empty()) {
+        return config_.allow_heuristic_fallback;
+    }
+
+#if defined(SURGICAL_CORE_HAS_ONNXRUNTIME)
+    try {
+        pimpl_->pinned_model_buffer = std::move(verified_bytes);
+        pimpl_->configure_session_options(config_);
+        pimpl_->session = std::make_unique<Ort::Session>(
+            pimpl_->env,
+            pimpl_->pinned_model_buffer->data(),
+            pimpl_->pinned_model_buffer->size(),
+            pimpl_->session_options
+        );
+        pimpl_->introspect_session();
+
+        is_model_loaded_ = true;
+        is_hardware_accelerated_ = true;
+        return true;
+    } catch (const std::exception& ex) {
+        pimpl_->session.reset();
+        pimpl_->pinned_model_buffer.reset();
+        std::cerr << "[ONNXInferenceEngine] Failed to initialize ONNX Runtime session from buffer: "
+                  << ex.what() << "\n";
+        return config_.allow_heuristic_fallback;
+    }
+#else
+    (void)verified_bytes;
+    return config_.allow_heuristic_fallback;
+#endif
+}
+
+bool ONNXInferenceEngine::initialize_from_verified_buffer(const uint8_t* data, size_t size) {
+    if (!data || size == 0U) {
+        is_model_loaded_ = false;
+        is_hardware_accelerated_ = false;
+        return config_.allow_heuristic_fallback;
+    }
+    auto copy_buf = std::make_shared<std::vector<uint8_t>>(data, data + size);
+    return initialize_from_verified_buffer(std::move(copy_buf));
+}
+
 bool ONNXInferenceEngine::initialize_session() {
     is_model_loaded_ = false;
     is_hardware_accelerated_ = false;
+#if defined(SURGICAL_CORE_HAS_ONNXRUNTIME)
+    pimpl_->session.reset();
+#endif
+    pimpl_->pinned_model_buffer.reset();
 
-    // Check if ONNX model file exists on disk across working directories & SDK root
-    std::ifstream f(config_.model_file_path.c_str(), std::ios::binary);
+    // Resolve ONNX model path across working directories & SDK root
+    std::ifstream f(config_.model_file_path.c_str(), std::ios::binary | std::ios::ate);
     if (!f.is_open()) {
         const std::vector<std::string> candidates = {
             "../" + config_.model_file_path,
@@ -66,7 +191,7 @@ bool ONNXInferenceEngine::initialize_session() {
 #endif
         };
         for (const auto& cand : candidates) {
-            f.open(cand.c_str(), std::ios::binary);
+            f.open(cand.c_str(), std::ios::binary | std::ios::ate);
             if (f.is_open()) {
                 config_.model_file_path = cand;
                 break;
@@ -74,82 +199,22 @@ bool ONNXInferenceEngine::initialize_session() {
         }
     }
 
-#if defined(SURGICAL_CORE_HAS_ONNXRUNTIME)
-    if (f.is_open()) {
-        f.close();
-        try {
-            pimpl_->session_options = Ort::SessionOptions();
-#if defined(__APPLE__)
-            // macOS heterogeneous P/E cores: single P-core thread avoids E-core fork-join stalls
-            pimpl_->session_options.SetIntraOpNumThreads(1);
-#else
-            // Linux: 2 intra-op threads with busy-spin disabled prevents vCPU/RT-throttler starvation
-            pimpl_->session_options.SetIntraOpNumThreads(2);
-            pimpl_->session_options.AddConfigEntry("session.intra_op.allow_spinning", "0");
-#endif
-            pimpl_->session_options.SetInterOpNumThreads(1);
-            pimpl_->session_options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-
-            // Attempt CoreML or CUDA provider if available
-#if defined(__APPLE__)
-            try {
-                // In ONNX Runtime C API on Apple Silicon, CoreML execution provider is registered via OrtSessionOptionsAppendExecutionProvider_CoreML
-                // uint32_t coreml_flags = 0;
-                // OrtSessionOptionsAppendExecutionProvider_CoreML(pimpl_->session_options, coreml_flags);
-            } catch (...) {}
-#endif
-
-            pimpl_->session = std::make_unique<Ort::Session>(
-                pimpl_->env,
-                config_.model_file_path.c_str(),
-                pimpl_->session_options
-            );
-
-            Ort::AllocatorWithDefaultOptions allocator;
-            size_t num_inputs = pimpl_->session->GetInputCount();
-            size_t num_outputs = pimpl_->session->GetOutputCount();
-
-            pimpl_->input_names_storage.clear();
-            pimpl_->input_names.clear();
-            for (size_t i = 0; i < num_inputs; ++i) {
-                auto name_ptr = pimpl_->session->GetInputNameAllocated(i, allocator);
-                pimpl_->input_names_storage.emplace_back(name_ptr.get());
-            }
-            for (const auto& s : pimpl_->input_names_storage) {
-                pimpl_->input_names.push_back(s.c_str());
-            }
-
-            pimpl_->output_names_storage.clear();
-            pimpl_->output_names.clear();
-            for (size_t i = 0; i < num_outputs; ++i) {
-                auto name_ptr = pimpl_->session->GetOutputNameAllocated(i, allocator);
-                pimpl_->output_names_storage.emplace_back(name_ptr.get());
-            }
-            for (const auto& s : pimpl_->output_names_storage) {
-                pimpl_->output_names.push_back(s.c_str());
-            }
-
-            if (num_inputs > 0) {
-                auto type_info = pimpl_->session->GetInputTypeInfo(0);
-                auto tensor_info = type_info.GetTensorTypeAndShapeInfo();
-                pimpl_->model_input_shape = tensor_info.GetShape();
-                pimpl_->model_input_rank = pimpl_->model_input_shape.size();
-            }
-
-            is_model_loaded_ = true;
-            is_hardware_accelerated_ = true;
-            return true;
-        } catch (const std::exception& ex) {
-            std::cerr << "[ONNXInferenceEngine] Warning: Failed to load ONNX runtime session: "
-                      << ex.what() << ". Falling back to vectorized SIMD inference.\n";
-        }
+    if (!f.is_open()) {
+        return config_.allow_heuristic_fallback;
     }
-#endif
 
-    // High-performance vectorized SIMD fallback
-    is_model_loaded_ = f.is_open();
-    is_hardware_accelerated_ = false;
-    return true;
+    const std::streamsize sz = f.tellg();
+    if (sz <= 0) {
+        return config_.allow_heuristic_fallback;
+    }
+    f.seekg(0, std::ios::beg);
+    auto model_bytes = std::make_shared<std::vector<uint8_t>>(static_cast<size_t>(sz));
+    if (!f.read(reinterpret_cast<char*>(model_bytes->data()), sz) || f.gcount() != sz) {
+        return config_.allow_heuristic_fallback;
+    }
+    f.close();
+
+    return initialize_from_verified_buffer(std::move(model_bytes));
 }
 
 bool ONNXInferenceEngine::segment_bscan(
@@ -166,7 +231,7 @@ bool ONNXInferenceEngine::segment_bscan(
     const auto t_start = std::chrono::high_resolution_clock::now();
 
 #if defined(SURGICAL_CORE_HAS_ONNXRUNTIME)
-    if (is_hardware_accelerated_ && pimpl_->session) {
+    if (is_hardware_accelerated_ && pimpl_->session && pimpl_->model_input_rank == 4) {
         try {
             const int64_t tensor_shape[4] = {1, 1, static_cast<int64_t>(height), static_cast<int64_t>(width)};
             const size_t total_elements = static_cast<size_t>(width) * height;
@@ -218,7 +283,11 @@ bool ONNXInferenceEngine::segment_bscan(
     }
 #endif
 
-    // Portable vectorized SIMD execution fallback
+    if (!config_.allow_heuristic_fallback) {
+        return false;
+    }
+
+    // Explicit legacy simulation-only heuristic fallback
     infer_fallback_simd(bscan_in, width, height, out_prob, out_classes);
 
     const auto t_end = std::chrono::high_resolution_clock::now();
@@ -385,8 +454,19 @@ bool ONNXInferenceEngine::segment_volume(
                 return true;
             } catch (const std::exception& e) {
                 std::cerr << "[ONNXInferenceEngine] 5D volumetric session error: " << e.what() << "\n";
+                if (!config_.allow_heuristic_fallback) {
+                    return false;
+                }
             }
         }
+    }
+    if (!config_.allow_heuristic_fallback &&
+        !(is_hardware_accelerated_ && is_model_loaded_ && pimpl_->session && pimpl_->model_input_rank == 4)) {
+        return false;
+    }
+#else
+    if (!config_.allow_heuristic_fallback) {
+        return false;
     }
 #endif
 
@@ -404,7 +484,9 @@ bool ONNXInferenceEngine::segment_volume(
             }
         }
 
-        segment_bscan(bscan_slice.data(), width, height, prob_slice.data(), class_slice.data());
+        if (!segment_bscan(bscan_slice.data(), width, height, prob_slice.data(), class_slice.data())) {
+            return false;
+        }
 
         for (uint32_t y = 0; y < height; ++y) {
             for (uint32_t x = 0; x < width; ++x) {

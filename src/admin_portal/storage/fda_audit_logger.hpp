@@ -42,8 +42,10 @@ public:
     [[nodiscard]] static std::string compute_sha256(const std::string& input);
     [[nodiscard]] static bool verify_signed_certificate(const std::string& certificate);
 
+#ifdef SURGICAL_CORE_TEST_HOOKS
     // Test utility: Injects deliberate corruption into a specific entry to verify tamper detection
     void tamper_with_entry_for_testing(size_t index, const std::string& corrupted_details);
+#endif
 
 private:
     mutable std::mutex mutex_;

@@ -51,25 +51,40 @@ void generate_test_bscan(uint32_t width, uint32_t height, std::vector<float>& bs
 }
 
 void test_model_loading_and_factory() {
-    std::cout << "[Test 1] Testing AIFactory::create_onnx_engine()...\n";
+    std::cout << "[Test 1] Testing AIFactory::create_onnx_engine() & Strict Anti-Spoofing Guard...\n";
 
-    auto engine = AIFactory::create_onnx_engine("models/swinunetr_margin_v1.onnx");
+    // Default engine resolves real 3D ONNX model (models/micro_unet3d_64.onnx) with heuristic fallback disabled
+    auto engine = AIFactory::create_onnx_engine();
     assert(engine != nullptr && "AIFactory failed to create ONNX engine!");
 
     auto* onnx_engine = dynamic_cast<ONNXInferenceEngine*>(engine.get());
     assert(onnx_engine != nullptr && "Engine is not an ONNXInferenceEngine instance!");
+#if defined(SURGICAL_CORE_HAS_ONNXRUNTIME)
+    assert(onnx_engine->is_model_loaded() && "Default micro_unet3d_64.onnx must load natively!");
+    assert(onnx_engine->is_hardware_accelerated() && "ONNX Runtime session must be active!");
+#endif
+
+    // Missing model with default allow_heuristic_fallback == false MUST fail closed (refuse inference)
+    auto missing_strict = AIFactory::create_onnx_engine("models/nonexistent_missing_model.onnx");
+    auto* strict_ptr = dynamic_cast<ONNXInferenceEngine*>(missing_strict.get());
+    assert(strict_ptr != nullptr);
+    assert(!strict_ptr->is_model_loaded() && !strict_ptr->is_hardware_accelerated());
+    std::vector<float> dummy_in(64 * 64, 0.25f);
+    std::vector<float> dummy_out(64 * 64, 0.0f);
+    assert(!strict_ptr->segment_bscan(dummy_in.data(), 64, 64, dummy_out.data(), nullptr) &&
+           "Strict ONNXInferenceEngine must refuse silent SIMD fallback on missing .onnx!");
 
     std::cout << "  - Engine created successfully.\n";
     std::cout << "  - Target model path: " << onnx_engine->get_model_path() << "\n";
-    std::cout << "  - Model loaded: " << (onnx_engine->is_model_loaded() ? "YES" : "SIMD Fallback") << "\n";
+    std::cout << "  - Model loaded: " << (onnx_engine->is_model_loaded() ? "YES" : "NO") << "\n";
     std::cout << "  - Hardware accelerated: " << (onnx_engine->is_hardware_accelerated() ? "YES" : "NO") << "\n";
     std::cout << "[Test 1 PASSED]\n\n";
 }
 
 void test_direct_bscan_segmentation() {
-    std::cout << "[Test 2] Testing Direct 2D B-Scan Slice Neural Inference (512x512)...\n";
+    std::cout << "[Test 2] Testing Direct 2D B-Scan Slice Segmentation (Explicit Legacy Fallback Opt-In)...\n";
 
-    auto engine = AIFactory::create_onnx_engine("models/swinunetr_margin_v1.onnx");
+    auto engine = AIFactory::create_onnx_engine("models/swinunetr_margin_v1.onnx", /*allow_heuristic_fallback=*/true);
     auto* onnx_engine = dynamic_cast<ONNXInferenceEngine*>(engine.get());
     assert(onnx_engine != nullptr);
 
@@ -114,7 +129,7 @@ void test_direct_bscan_segmentation() {
 void test_volume_segmentation_and_clearance() {
     std::cout << "[Test 3] Testing 3D SVOVolume Segmentation, Marching Cubes & 12-Sector Radar...\n";
 
-    auto engine = AIFactory::create_onnx_engine("models/swinunetr_margin_v1.onnx");
+    auto engine = AIFactory::create_onnx_engine("models/swinunetr_margin_v1.onnx", /*allow_heuristic_fallback=*/true);
 
     // Construct a multi-slice SVO volume (64 x 64 x 16)
     constexpr uint32_t vw = 64;
@@ -177,7 +192,7 @@ void test_volume_segmentation_and_clearance() {
 void benchmark_line_rate_latency() {
     std::cout << "[Test 4] Benchmarking Line-Rate Inference Latency (100 B-scan Slices)...\n";
 
-    auto engine = AIFactory::create_onnx_engine("models/swinunetr_margin_v1.onnx");
+    auto engine = AIFactory::create_onnx_engine("models/swinunetr_margin_v1.onnx", /*allow_heuristic_fallback=*/true);
     auto* onnx_engine = dynamic_cast<ONNXInferenceEngine*>(engine.get());
     assert(onnx_engine != nullptr);
 

@@ -24,6 +24,7 @@ VerilatorFPGABus::VerilatorFPGABus()
     top_->brake_locked_ok_i = 1;
     top_->fiber_ok_i = 1;
     top_->foot_pedal_i = 0;
+    top_->shutter_closed_sensor_i = 1;
     top_->xy2_status_rx_i = 0;
     top_->ecg_rwave_ok_i = 1;
 
@@ -35,8 +36,10 @@ VerilatorFPGABus::VerilatorFPGABus()
 VerilatorFPGABus::~VerilatorFPGABus() = default;
 
 void VerilatorFPGABus::tick_posedge_negedge() {
+    top_->shutter_closed_sensor_i = simulated_shutter_stuck_ ? 0 : (top_->shutter_24v_en_o ? 0 : 1);
     top_->clk = 1;
     top_->eval();
+    top_->shutter_closed_sensor_i = simulated_shutter_stuck_ ? 0 : (top_->shutter_24v_en_o ? 0 : 1);
     top_->clk = 0;
     top_->eval();
     ++cycle_count_;
@@ -170,6 +173,11 @@ void VerilatorFPGABus::trip_interlock(InterlockCause cause) {
         case InterlockCause::ECG_WINDOW_VETO:
             set_ecg_rwave_window_ok(false);
             break;
+        case InterlockCause::SHUTTER_STUCK_OPEN:
+            set_simulated_shutter_stuck(true);
+            write_reg32(FPGARegisters::REG_SYSTEM_CONTROL, 0U);
+            step_cycles(600005);
+            break;
         default:
             write_reg32(FPGARegisters::REG_SYSTEM_CONTROL, 0U);
             break;
@@ -202,6 +210,12 @@ void VerilatorFPGABus::set_fiber_ok(bool intact) {
 
 void VerilatorFPGABus::set_foot_pedal(bool pressed) {
     top_->foot_pedal_i = pressed ? 1 : 0;
+    top_->eval();
+}
+
+void VerilatorFPGABus::set_simulated_shutter_stuck(bool stuck) {
+    simulated_shutter_stuck_ = stuck;
+    top_->shutter_closed_sensor_i = simulated_shutter_stuck_ ? 0 : (top_->shutter_24v_en_o ? 0 : 1);
     top_->eval();
 }
 

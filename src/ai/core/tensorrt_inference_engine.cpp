@@ -7,11 +7,17 @@
 #include <iostream>
 
 
-namespace SurgicalCore::AI {
-
 #if defined(SURGICAL_CORE_ENABLE_TENSORRT)
 #include <NvInfer.h>
 #include <cuda_runtime.h>
+#if defined(SURGICAL_CORE_HAS_NVONNXPARSER)
+#include <NvOnnxParser.h>
+#endif
+#endif
+
+namespace SurgicalCore::AI {
+
+#if defined(SURGICAL_CORE_ENABLE_TENSORRT)
 
 namespace {
 class TrtLogger : public nvinfer1::ILogger {
@@ -105,15 +111,60 @@ struct TensorRTInferenceEngine::CudaImpl {
             return false;
         }
 
+        std::vector<char> buffer;
         std::ifstream file(trt_path, std::ios::binary | std::ios::ate);
-        if (!file.is_open()) {
-            return false;
+        if (file.is_open() && trt_path.find(".onnx") == std::string::npos) {
+            const std::streamsize size = file.tellg();
+            if (size > 0) {
+                file.seekg(0, std::ios::beg);
+                buffer.resize(static_cast<size_t>(size));
+                if (!file.read(buffer.data(), size)) {
+                    buffer.clear();
+                }
+            }
         }
+        file.close();
 
-        std::streamsize size = file.tellg();
-        file.seekg(0, std::ios::beg);
-        std::vector<char> buffer(size);
-        if (!file.read(buffer.data(), size)) {
+#if defined(SURGICAL_CORE_HAS_NVONNXPARSER)
+        // Build serialized TensorRT plan from .onnx via nvonnxparser when prebuilt .engine/.plan cache is absent
+        if (buffer.empty() && !config.model_file_path.empty()) {
+            std::unique_ptr<nvinfer1::IBuilder> builder(nvinfer1::createInferBuilder(g_trt_logger));
+            if (builder) {
+                const uint32_t explicit_batch =
+                    1U << static_cast<uint32_t>(nvinfer1::NetworkDefinitionCreationFlag::kEXPLICIT_BATCH);
+                std::unique_ptr<nvinfer1::INetworkDefinition> network(builder->createNetworkV2(explicit_batch));
+                std::unique_ptr<nvonnxparser::IParser> parser(
+                    network ? nvonnxparser::createParser(*network, g_trt_logger) : nullptr);
+
+                if (parser && parser->parseFromFile(
+                        config.model_file_path.c_str(),
+                        static_cast<int>(nvinfer1::ILogger::Severity::kWARNING))) {
+                    std::unique_ptr<nvinfer1::IBuilderConfig> bcfg(builder->createBuilderConfig());
+                    if (bcfg) {
+                        if (config.precision == Precision::FP16 && builder->platformHasFastFp16()) {
+                            bcfg->setFlag(nvinfer1::BuilderFlag::kFP16);
+                        } else if (config.precision == Precision::INT8 && builder->platformHasFastInt8()) {
+                            bcfg->setFlag(nvinfer1::BuilderFlag::kINT8);
+                        }
+                        std::unique_ptr<nvinfer1::IHostMemory> plan(
+                            builder->buildSerializedNetwork(*network, *bcfg));
+                        if (plan && plan->size() > 0) {
+                            const auto* plan_ptr = static_cast<const char*>(plan->data());
+                            buffer.assign(plan_ptr, plan_ptr + plan->size());
+                            if (!config.engine_cache_path.empty()) {
+                                std::ofstream cache_out(config.engine_cache_path, std::ios::binary);
+                                if (cache_out.is_open()) {
+                                    cache_out.write(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+#endif
+
+        if (buffer.empty()) {
             return false;
         }
 

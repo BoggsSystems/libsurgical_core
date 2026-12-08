@@ -4,6 +4,7 @@
 #include <arpa/inet.h>
 #include <array>
 #include <cassert>
+#include <csignal>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -123,9 +124,11 @@ void test_fda_part_11_merkle_audit_chain() {
     tampered_cert.replace(cert_pos, 21, "SURGICAL-CORE-CART-99");
     assert(FDAAuditLogger::verify_signed_certificate(tampered_cert) == false);
 
+#ifdef SURGICAL_CORE_TEST_HOOKS
     // 3. TAMPER DETECTION TEST: Deliberately modify record #2
     dynamic_cast<FDAAuditLogger*>(bundle.audit_logger.get())->tamper_with_entry_for_testing(2, "Tampered details");
     assert(bundle.audit_logger->verify_chain_integrity() == false); // Must detect tampering!
+#endif
 
     // 4. Cryptographic SHA-256 NIST test vector verification
     assert(FDAAuditLogger::compute_sha256("abc") ==
@@ -471,6 +474,7 @@ void test_tls13_enterprise_transport() {
 }
 
 int main() {
+    std::signal(SIGPIPE, SIG_IGN);
     std::cout << "============================================================" << std::endl;
     std::cout << "  SurgicalCore: Phase 11 Admin Portal & Enterprise Data Tests " << std::endl;
     std::cout << "============================================================" << std::endl;

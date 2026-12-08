@@ -21,8 +21,9 @@ struct ModelConfig {
     std::string model_name{"SwinUNETR_3D_SurgicalMargin_v1"};
     BackendType backend{BackendType::CPU_HEURISTIC};
     Precision precision{Precision::FP16};
-    std::string model_file_path{"models/swinunetr_margin_v1.onnx"};
-    std::string engine_cache_path{"models/swinunetr_margin_v1.engine"};
+    std::string model_file_path{"models/micro_unet3d_64.onnx"};
+    std::string engine_cache_path{"models/micro_unet3d_64.engine"};
+    bool allow_heuristic_fallback{false}; // Must remain false in clinical/production operation
 
     float probability_threshold{0.50f};      // Minimum confidence to classify as tumor
     float safety_buffer_margin_um{500.0f};   // 0.5 mm conservative surgical margin

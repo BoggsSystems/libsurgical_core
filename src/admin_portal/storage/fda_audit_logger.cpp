@@ -527,11 +527,13 @@ bool FDAAuditLogger::verify_signed_certificate(const std::string& certificate) {
     return ok;
 }
 
+#ifdef SURGICAL_CORE_TEST_HOOKS
 void FDAAuditLogger::tamper_with_entry_for_testing(size_t index, const std::string& corrupted_details) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (index < entries_.size()) {
         entries_[index].details = corrupted_details; // Modify content without updating hash
     }
 }
+#endif
 
 } // namespace SurgicalCore::AdminPortal

@@ -161,11 +161,17 @@ void test_circuit_breaker_resilience() {
 }
 
 void test_dicom_part10_binary_and_fhir_verification() {
-    std::cout << "[Test 6] DICOM Part 10 & FHIR R4 Standard Format Compliance..." << std::endl;
+    std::cout << "[Test 6] DICOM Part 10 Explicit VR LE & Zero-Corruption 3D Reader/Writer..." << std::endl;
     ClinicalRepository repo("test_spool.db");
 
-    // Verify worklist data passes into Cockpit Worklist Service
-    std::vector<uint8_t> test_volume(256 * 256 * 2, 0x77);
+    const uint32_t dx = 64;
+    const uint32_t dy = 48;
+    const uint32_t dz = 16;
+    std::vector<uint8_t> test_volume(dx * dy * dz);
+    for (size_t i = 0; i < test_volume.size(); ++i) {
+        test_volume[i] = static_cast<uint8_t>((i * 29U + 7U) & 0xFFU);
+    }
+
     StageExportRequest req{};
     req.patient_id = "MRN_194827";
     req.surgeon_id = "DR_LIN";
@@ -173,16 +179,50 @@ void test_dicom_part10_binary_and_fhir_verification() {
     req.margin_clearance_percent = 99.5f;
     req.laser_energy_joules = 8.5f;
     req.ablation_depth_mm = 0.320f;
-    req.dim_x = 256;
-    req.dim_y = 256;
-    req.dim_z = 1;
+    req.dim_x = dx;
+    req.dim_y = dy;
+    req.dim_z = dz;
 
     std::string job_id;
     bool ok = repo.export_stage(req, test_volume.data(), test_volume.size(), job_id);
     assert(ok);
     assert(!job_id.empty());
 
-    std::cout << "  -> PASSED: Validated DICOM Part 10 and FHIR R4 generation." << std::endl;
+    // 1. Verify enqueued DICOM Part 10 byte buffer directly via DicomPart10IO::read_buffer
+    std::vector<uint8_t> dicom_bytes;
+    assert(repo.get_job_dicom_part10(job_id, dicom_bytes));
+    assert(dicom_bytes.size() > 132 + test_volume.size());
+    for (size_t i = 0; i < 128; ++i) {
+        assert(dicom_bytes[i] == 0x00U);
+    }
+    assert(std::memcmp(dicom_bytes.data() + 128, "DICM", 4) == 0);
+
+    DicomPart10VolumeData parsed_mem{};
+    assert(DicomPart10IO::read_buffer(dicom_bytes.data(), dicom_bytes.size(), parsed_mem));
+    assert(parsed_mem.transfer_syntax_uid == "1.2.840.10008.1.2.1");
+    assert(parsed_mem.modality == "OT");
+    assert(parsed_mem.patient_id == "MRN_194827");
+    assert(parsed_mem.photometric_interpretation == "MONOCHROME2");
+    assert(parsed_mem.samples_per_pixel == 1U);
+    assert(parsed_mem.dim_x == dx);
+    assert(parsed_mem.dim_y == dy);
+    assert(parsed_mem.dim_z == dz);
+    assert(parsed_mem.bits_allocated == 8U);
+    assert(parsed_mem.bits_stored == 8U);
+    assert(parsed_mem.high_bit == 7U);
+    assert(parsed_mem.pixel_representation == 0U);
+    assert(parsed_mem.voxels == test_volume);
+
+    // 2. Verify file write + sc_clinical_read_dicom_part10 round-trip
+    const std::string dcm_path = "test_part10_roundtrip.dcm";
+    assert(DicomPart10IO::write_file(dcm_path, req, test_volume.data(), test_volume.size(), "OT"));
+    DicomPart10VolumeData parsed_file{};
+    assert(DicomPart10IO::read_file(dcm_path, parsed_file));
+    assert(parsed_file.dim_x == dx && parsed_file.dim_y == dy && parsed_file.dim_z == dz);
+    assert(parsed_file.voxels == test_volume);
+    std::filesystem::remove(dcm_path);
+
+    std::cout << "  -> PASSED: Validated DICOM Part 10 preamble/meta/tags and zero-corruption 3D voxel round-trip." << std::endl;
 }
 
 void test_persistent_spool_and_crash_recovery() {

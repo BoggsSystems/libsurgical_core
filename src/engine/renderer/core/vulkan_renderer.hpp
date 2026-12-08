@@ -42,6 +42,7 @@ public:
 
     // Vulkan Device & Compute Dispatch Information
     [[nodiscard]] Vulkan::VulkanDeviceInfo get_device_info() const noexcept;
+    [[nodiscard]] bool is_native_vulkan_linked() const noexcept { return device_info_.is_native_vulkan_linked; }
     [[nodiscard]] Vulkan::VulkanWorkgroupDispatch calculate_dispatch_dimensions() const noexcept;
     void set_backend_mode(Vulkan::ComputeBackendMode mode) noexcept;
 

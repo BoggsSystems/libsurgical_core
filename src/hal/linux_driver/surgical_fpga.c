@@ -1,14 +1,26 @@
 // SPDX-License-Identifier: MIT
 /*
- * SurgicalCore Medical Robotics - Linux Kernel FPGA Character Device Driver
- * Target: AMD Zynq UltraScale+ PCIe / AXI Bus Emulation
- * Provides mmap() BAR0 window, 4MB DMA circular ring buffer, atomic ioctl()
- * safety controls, and poll() MSI-X interrupts.
+ * SurgicalCore Medical Robotics - Linux PCIe BAR0 & Coherent DMA Kernel Driver
+ * Hardware Target: Trenz TE0712-02 (Xilinx Artix-7 XC7A100T-2FGG484I, 0x10EE:0x7024,
+ *                  Boggs Systems Subvendor 0xB066:0x0200)
+ *
+ * Implements:
+ *   - Real <linux/pci.h> struct pci_driver (pci_enable_device, pci_request_regions,
+ *     pci_set_master, pci_iomap BAR0 4096B, dma_alloc_coherent 4MB ring,
+ *     pci_alloc_irq_vectors MSI interrupt handler waking poll/read waitqueue on SAF-01 fault)
+ *   - Zero-copy userspace BAR0 MMIO mmap() & coherent DMA ring mmap()
+ *   - Explicit module_param(emulate_without_hw, bool, 0444) fallback strictly for
+ *     headless CI VMs without physical Xilinx PCIe silicon.
  */
 
 #include <linux/init.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/kernel.h>
+#include <linux/pci.h>
+#include <linux/dma-mapping.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
 #include <linux/fs.h>
 #include <linux/cdev.h>
 #include <linux/device.h>
@@ -21,29 +33,45 @@
 #include <linux/wait.h>
 #include <linux/hrtimer.h>
 #include <linux/ktime.h>
+#include <linux/version.h>
 
 #include "surgical_fpga_uapi.h"
 
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_AUTHOR("Boggs Systems");
-MODULE_DESCRIPTION("SurgicalCore FPGA PCIe BAR0 & DMA Driver with mmap and ioctl interlocks");
-MODULE_VERSION("1.1.0");
+MODULE_DESCRIPTION("SurgicalCore Xilinx Artix-7 PCIe BAR0, MSI & Coherent DMA Driver");
+MODULE_VERSION("2.0.0");
+
+static bool emulate_without_hw = false;
+module_param(emulate_without_hw, bool, 0444);
+MODULE_PARM_DESC(emulate_without_hw,
+                 "Enable RAM-backed BAR0/DMA emulation solely for CI VMs without physical PCIe silicon");
 
 struct surgical_fpga_dev {
+    struct pci_dev *pdev;
+    bool is_emulated;
+    bool chrdev_ready;
+
     dev_t devt;
     struct cdev cdev;
     struct class *class;
     struct device *device;
 
-    // BAR0 Control Registers
+    /* Physical PCIe BAR0 MMIO (pci_iomap) or CI emulation fallback page */
+    void __iomem *bar0_iomem;
+    resource_size_t bar0_phys;
+    resource_size_t bar0_len;
     struct page *bar0_pages;
     unsigned int bar0_order;
     void *bar0_virt;
 
-    // PCIe DMA Ring Buffer (4 MB)
+    /* Coherent PCIe DMA Ring Buffer (4 MB) or CI emulation fallback pages */
+    dma_addr_t dma_handle;
+    void *dma_virt;
     struct page *dma_pages;
     unsigned int dma_order;
-    void *dma_virt;
+
+    int msi_irq;
 
     bool dma_active;
     struct hrtimer dma_timer;
@@ -67,7 +95,7 @@ struct surgical_fpga_dev {
     uint32_t is_cleared;
     uint64_t last_heartbeat_ns;
 
-    // Galvo Hardware FIFO Queue & Crater Depth Tracking
+    /* Emulation-mode FIFO & telemetry shadow */
     struct surgical_galvo_cmd galvo_fifo[SURGICAL_GALVO_QUEUE_CAPACITY];
     uint32_t galvo_head;
     uint32_t galvo_tail;
@@ -79,18 +107,76 @@ struct surgical_fpga_dev {
 };
 
 static struct surgical_fpga_dev g_dev;
+static bool g_pci_driver_registered;
+static bool g_pci_device_probed;
 
-static inline void sync_bar0_status(struct surgical_fpga_dev *dev) {
-    uint32_t *regs = (uint32_t *)dev->bar0_virt;
-    regs[SURGICAL_REG_SHUTTER_STATE / 4] = dev->shutter_state;
-    regs[SURGICAL_REG_INTERLOCK_CAUSE / 4] = dev->interlock_cause;
-    regs[SURGICAL_REG_ESTOP_STATE / 4] = (dev->interlock_cause == 1) ? 0 : 1;
-    regs[SURGICAL_REG_STATUS_FLAGS / 4] = 0x1 | (dev->is_cleared ? 0x4 : 0x0) | (dev->shutter_state == 2 ? 0x2 : 0x0);
-    regs[SURGICAL_REG_GALVO_QUEUE_HEAD / 4] = dev->galvo_head;
-    regs[SURGICAL_REG_GALVO_QUEUE_TAIL / 4] = dev->galvo_tail;
-    regs[SURGICAL_REG_CRATER_DEPTH_UM / 4] = dev->crater_depth_um;
+static inline uint32_t sc_bar0_read32(struct surgical_fpga_dev *dev, uint32_t offset) {
+    if (!dev->is_emulated && dev->bar0_iomem)
+        return ioread32((uint8_t __iomem *)dev->bar0_iomem + offset);
+    if (dev->bar0_virt)
+        return ((volatile uint32_t *)dev->bar0_virt)[offset / 4];
+    return 0xFFFFFFFFU;
+}
+
+static inline void sc_bar0_write32(struct surgical_fpga_dev *dev, uint32_t offset, uint32_t val) {
+    if (!dev->is_emulated && dev->bar0_iomem) {
+        iowrite32(val, (uint8_t __iomem *)dev->bar0_iomem + offset);
+        return;
+    }
+    if (dev->bar0_virt)
+        ((volatile uint32_t *)dev->bar0_virt)[offset / 4] = val;
+}
+
+static inline void sync_emulated_bar0_status(struct surgical_fpga_dev *dev) {
+    uint32_t *regs;
+    if (!dev->is_emulated || !dev->bar0_virt)
+        return;
+    regs = (uint32_t *)dev->bar0_virt;
+    regs[SURGICAL_REG_SHUTTER_STATE / 4]       = dev->shutter_state;
+    regs[SURGICAL_REG_INTERLOCK_CAUSE / 4]     = dev->interlock_cause;
+    regs[SURGICAL_REG_ESTOP_STATE / 4]         = (dev->interlock_cause == 1) ? 0 : 1;
+    regs[SURGICAL_REG_STATUS_FLAGS / 4]        = 0x1U | (dev->is_cleared ? 0x4U : 0x0U) |
+                                                 (dev->shutter_state == 2 ? 0x2U : 0x0U) |
+                                                 (dev->galvo_count == 0 ? 0x8U : 0x0U);
+    regs[SURGICAL_REG_GALVO_QUEUE_HEAD / 4]    = dev->galvo_head;
+    regs[SURGICAL_REG_GALVO_QUEUE_TAIL / 4]    = dev->galvo_tail;
+    regs[SURGICAL_REG_FIFO_DEPTH / 4]          = dev->galvo_count;
+    regs[SURGICAL_REG_CRATER_DEPTH_UM / 4]     = dev->crater_depth_um;
     regs[SURGICAL_REG_ENERGY_DELIVERED_UJ / 4] = dev->energy_delivered_uj;
-    regs[SURGICAL_REG_VAPORIZED_VOXELS / 4] = dev->vaporized_voxels;
+    regs[SURGICAL_REG_VAPORIZED_VOXELS / 4]    = dev->vaporized_voxels;
+}
+
+/*
+ * Real PCIe MSI Interrupt Handler (wakes userspace poll/read on SAF-01 hardware fault)
+ */
+static irqreturn_t surgical_fpga_msi_isr(int irq, void *dev_id) {
+    struct surgical_fpga_dev *dev = (struct surgical_fpga_dev *)dev_id;
+    unsigned long flags;
+    uint32_t status_flags;
+    uint32_t cause;
+    uint32_t shutter;
+
+    (void)irq;
+    spin_lock_irqsave(&dev->lock, flags);
+
+    status_flags = sc_bar0_read32(dev, SURGICAL_REG_STATUS_FLAGS);
+    cause        = sc_bar0_read32(dev, SURGICAL_REG_INTERLOCK_CAUSE);
+    shutter      = sc_bar0_read32(dev, SURGICAL_REG_SHUTTER_STATE);
+
+    dev->interlock_cause = cause;
+    dev->shutter_state   = shutter;
+    dev->is_cleared      = ((status_flags & 0x04U) != 0U && cause == 0U) ? 1U : 0U;
+
+    if (!dev->is_cleared || cause != 0U) {
+        dev->irq_pending |= (SURGICAL_IRQ_ESTOP_TRIP | SURGICAL_IRQ_SAF01_FAULT);
+    } else {
+        dev->irq_pending |= SURGICAL_IRQ_DMA_FRAME_READY;
+    }
+    dev->irq_count++;
+    wake_up_interruptible(&dev->irq_wait);
+
+    spin_unlock_irqrestore(&dev->lock, flags);
+    return IRQ_HANDLED;
 }
 
 static enum hrtimer_restart surgical_dma_timer_cb(struct hrtimer *timer) {
@@ -102,7 +188,7 @@ static enum hrtimer_restart surgical_dma_timer_cb(struct hrtimer *timer) {
     int a, p;
 
     spin_lock_irqsave(&dev->lock, flags);
-    if (!dev->dma_active) {
+    if (!dev->dma_active || !dev->dma_virt) {
         spin_unlock_irqrestore(&dev->lock, flags);
         return HRTIMER_NORESTART;
     }
@@ -117,15 +203,14 @@ static enum hrtimer_restart surgical_dma_timer_cb(struct hrtimer *timer) {
     slot = dev->dma_head_slot;
     slot_buf = (uint16_t *)((char *)dev->dma_virt + (slot * SURGICAL_DMA_SLOT_SIZE));
 
-    // Synthesize realistic OCT interferogram fringes:
-    // 512 A-scans * 1024 depth samples (uint16)
-    // Carrier wave with spatial decay imitating tissue backscattering
-    for (a = 0; a < 512; a++) {
-        uint16_t *line = slot_buf + (a * 1024);
-        for (p = 0; p < 1024; p++) {
-            uint32_t carrier = (p * 32 * 256) / 1024;
-            uint16_t envelope = (p < 512) ? (28000 - p * 35) : 8000;
-            line[p] = envelope + ((carrier & 0x80) ? 6000 : 0);
+    if (dev->is_emulated) {
+        for (a = 0; a < 512; a++) {
+            uint16_t *line = slot_buf + (a * 1024);
+            for (p = 0; p < 1024; p++) {
+                uint32_t carrier = (p * 32 * 256) / 1024;
+                uint16_t envelope = (p < 512) ? (28000 - p * 35) : 8000;
+                line[p] = envelope + ((carrier & 0x80) ? 6000 : 0);
+            }
         }
     }
 
@@ -144,8 +229,8 @@ static enum hrtimer_restart surgical_dma_timer_cb(struct hrtimer *timer) {
 }
 
 static int surgical_fpga_open(struct inode *inode, struct file *filp) {
+    (void)inode;
     filp->private_data = &g_dev;
-    pr_info("surgical_fpga: Device opened by PID %d (%s)\n", current->pid, current->comm);
     return 0;
 }
 
@@ -153,14 +238,20 @@ static int surgical_fpga_release(struct inode *inode, struct file *filp) {
     struct surgical_fpga_dev *dev = filp->private_data;
     unsigned long flags;
 
+    (void)inode;
     spin_lock_irqsave(&dev->lock, flags);
-    dev->shutter_state = 0; // DROPPED_SAFE
+    dev->shutter_state = 0;
     dev->dma_active = false;
-    sync_bar0_status(dev);
+    if (!dev->is_emulated) {
+        /* Fail-safe disarm on fd close: clear Arm + LaserEn bits in BAR0 REG_SYSTEM_CONTROL */
+        uint32_t ctrl = sc_bar0_read32(dev, SURGICAL_REG_SYSTEM_CONTROL);
+        sc_bar0_write32(dev, SURGICAL_REG_SYSTEM_CONTROL, ctrl & ~0x03U);
+    } else {
+        sync_emulated_bar0_status(dev);
+    }
     spin_unlock_irqrestore(&dev->lock, flags);
 
     hrtimer_cancel(&dev->dma_timer);
-    pr_info("surgical_fpga: Device closed by PID %d - Safe-dropped & DMA stopped\n", current->pid);
     return 0;
 }
 
@@ -168,126 +259,176 @@ static int surgical_fpga_mmap(struct file *filp, struct vm_area_struct *vma) {
     struct surgical_fpga_dev *dev = filp->private_data;
     unsigned long size = vma->vm_end - vma->vm_start;
     unsigned long pgoff = vma->vm_pgoff;
-    unsigned long pfn;
-    int ret;
-
-    vma->vm_page_prot = pgprot_device(vma->vm_page_prot);
 
     if (pgoff == 0) {
-        // PCIe BAR0 Register Window (64 KB)
-        if (size > SURGICAL_FPGA_BAR0_SIZE) {
-            pr_warn("surgical_fpga: mmap size 0x%lx exceeds BAR0 size 0x%x\n", size, SURGICAL_FPGA_BAR0_SIZE);
+        if (size > SURGICAL_FPGA_BAR0_SIZE)
             return -EINVAL;
+
+        if (!dev->is_emulated) {
+            vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
+            return io_remap_pfn_range(vma, vma->vm_start,
+                                      dev->bar0_phys >> PAGE_SHIFT,
+                                      size, vma->vm_page_prot);
         }
-        pfn = page_to_pfn(dev->bar0_pages);
-        ret = remap_pfn_range(vma, vma->vm_start, pfn, size, vma->vm_page_prot);
-        if (ret) return ret;
-        pr_info("surgical_fpga: mmap BAR0 (0x%lx bytes) mapped at 0x%lx\n", size, vma->vm_start);
-        return 0;
+        vma->vm_page_prot = pgprot_device(vma->vm_page_prot);
+        return remap_pfn_range(vma, vma->vm_start,
+                               page_to_pfn(dev->bar0_pages),
+                               size, vma->vm_page_prot);
     } else if (pgoff == (SURGICAL_DMA_MMAP_OFFSET >> PAGE_SHIFT)) {
-        // PCIe DMA Circular Ring Buffer (4 MB)
-        if (size > SURGICAL_DMA_TOTAL_SIZE) {
-            pr_warn("surgical_fpga: mmap size 0x%lx exceeds DMA total size 0x%x\n", size, SURGICAL_DMA_TOTAL_SIZE);
+        if (size > SURGICAL_DMA_TOTAL_SIZE)
             return -EINVAL;
+
+        if (!dev->is_emulated && dev->pdev) {
+            int ret;
+            vma->vm_pgoff = 0;
+            ret = dma_mmap_coherent(&dev->pdev->dev, vma,
+                                    dev->dma_virt, dev->dma_handle, size);
+            vma->vm_pgoff = pgoff;
+            return ret;
         }
-        pfn = page_to_pfn(dev->dma_pages);
-        ret = remap_pfn_range(vma, vma->vm_start, pfn, size, vma->vm_page_prot);
-        if (ret) return ret;
-        pr_info("surgical_fpga: mmap DMA ring buffer (0x%lx bytes) mapped at 0x%lx\n", size, vma->vm_start);
-        return 0;
+        vma->vm_page_prot = pgprot_device(vma->vm_page_prot);
+        return remap_pfn_range(vma, vma->vm_start,
+                               page_to_pfn(dev->dma_pages),
+                               size, vma->vm_page_prot);
     }
 
-    pr_warn("surgical_fpga: Unknown mmap offset 0x%lx\n", pgoff << PAGE_SHIFT);
     return -EINVAL;
+}
+
+static void sc_push_frame64_locked(struct surgical_fpga_dev *dev, uint64_t frame64) {
+    uint32_t lo = (uint32_t)(frame64 & 0xFFFFFFFFULL);
+    uint32_t hi = (uint32_t)((frame64 >> 32) & 0xFFFFFFFFULL);
+
+    sc_bar0_write32(dev, SURGICAL_REG_FIFO_PUSH_LO, lo);
+    wmb();
+    sc_bar0_write32(dev, SURGICAL_REG_FIFO_PUSH_HI, hi);
+
+    if (dev->is_emulated) {
+        dev->executed_galvo_cmds++;
+        if (((hi >> 16) & 0x01U) != 0U) {
+            dev->energy_delivered_uj += (hi & 0xFFFFU) ? (hi & 0xFFFFU) : 2U;
+            dev->vaporized_voxels += 1U;
+            if (dev->crater_depth_um < 3000U)
+                dev->crater_depth_um += 1U;
+        }
+        sync_emulated_bar0_status(dev);
+    }
 }
 
 static long surgical_fpga_ioctl(struct file *filp, unsigned int cmd, unsigned long arg) {
     struct surgical_fpga_dev *dev = filp->private_data;
     unsigned long flags;
-    int ret = 0;
 
     switch (cmd) {
     case SURGICAL_IOC_ARM_LASER:
         spin_lock_irqsave(&dev->lock, flags);
-        if (!dev->is_cleared || dev->interlock_cause != 0) {
-            spin_unlock_irqrestore(&dev->lock, flags);
-            pr_warn("surgical_fpga: Cannot arm laser - Interlock active (cause=%u)\n", dev->interlock_cause);
-            return -EPERM;
+        if (!dev->is_emulated) {
+            uint32_t st = sc_bar0_read32(dev, SURGICAL_REG_STATUS_FLAGS);
+            uint32_t cause = sc_bar0_read32(dev, SURGICAL_REG_INTERLOCK_CAUSE);
+            if ((st & 0x04U) == 0U || cause != 0U) {
+                spin_unlock_irqrestore(&dev->lock, flags);
+                return -EPERM;
+            }
+            sc_bar0_write32(dev, SURGICAL_REG_SYSTEM_CONTROL,
+                            sc_bar0_read32(dev, SURGICAL_REG_SYSTEM_CONTROL) | 0x03U);
+        } else {
+            if (!dev->is_cleared || dev->interlock_cause != 0) {
+                spin_unlock_irqrestore(&dev->lock, flags);
+                return -EPERM;
+            }
+            dev->shutter_state = 1;
+            sync_emulated_bar0_status(dev);
         }
-        dev->shutter_state = 1; // ARMED
-        sync_bar0_status(dev);
         spin_unlock_irqrestore(&dev->lock, flags);
-        pr_info("surgical_fpga: Laser ARMED by userspace ioctl\n");
-        break;
+        return 0;
 
     case SURGICAL_IOC_DROP_LASER:
         spin_lock_irqsave(&dev->lock, flags);
-        dev->shutter_state = 0; // DROPPED_SAFE
-        sync_bar0_status(dev);
+        dev->shutter_state = 0;
+        if (!dev->is_emulated) {
+            uint32_t ctrl = sc_bar0_read32(dev, SURGICAL_REG_SYSTEM_CONTROL);
+            sc_bar0_write32(dev, SURGICAL_REG_SYSTEM_CONTROL, ctrl & ~0x03U);
+        } else {
+            sync_emulated_bar0_status(dev);
+        }
         spin_unlock_irqrestore(&dev->lock, flags);
-        pr_info("surgical_fpga: Laser DROPPED to safe state by ioctl\n");
-        break;
+        return 0;
 
     case SURGICAL_IOC_FEED_WATCHDOG: {
         uint64_t ts = 0;
-        if (copy_from_user(&ts, (void __user *)arg, sizeof(ts))) {
+        if (copy_from_user(&ts, (void __user *)arg, sizeof(ts)))
             return -EFAULT;
-        }
         spin_lock_irqsave(&dev->lock, flags);
         dev->last_heartbeat_ns = ts;
-        {
-            uint32_t *regs = (uint32_t *)dev->bar0_virt;
-            regs[SURGICAL_REG_WATCHDOG_HEARTBEAT / 4] = (uint32_t)(ts & 0xFFFFFFFF);
-        }
+        sc_bar0_write32(dev, SURGICAL_REG_WATCHDOG_HEARTBEAT, (uint32_t)(ts & 0xFFFFFFFFULL));
         spin_unlock_irqrestore(&dev->lock, flags);
-        break;
+        return 0;
     }
 
     case SURGICAL_IOC_TRIGGER_ESTOP: {
-        uint32_t cause = 1; // Default E_STOP_BUTTON
-        if (arg) {
-            if (copy_from_user(&cause, (void __user *)arg, sizeof(cause))) {
-                return -EFAULT;
-            }
-        }
+        uint32_t cause = 1;
+        if (arg && copy_from_user(&cause, (void __user *)arg, sizeof(cause)))
+            return -EFAULT;
         spin_lock_irqsave(&dev->lock, flags);
-        dev->shutter_state = 3; // FAULT_TRIPPED
+        dev->shutter_state = 3;
         dev->interlock_cause = cause;
         dev->is_cleared = 0;
-        dev->irq_pending |= SURGICAL_IRQ_ESTOP_TRIP;
-        dev->irq_count++;
-        sync_bar0_status(dev);
-        wake_up_interruptible(&dev->irq_wait);
+        if (!dev->is_emulated) {
+            /* Disarm and trip motion comparator immediately on hardware */
+            sc_bar0_write32(dev, SURGICAL_REG_MOTION_DISPLACEMENT_UM, 0x000FFFFFU);
+            sc_bar0_write32(dev, SURGICAL_REG_SYSTEM_CONTROL, 0U);
+        } else {
+            dev->irq_pending |= SURGICAL_IRQ_ESTOP_TRIP;
+            dev->irq_count++;
+            sync_emulated_bar0_status(dev);
+            wake_up_interruptible(&dev->irq_wait);
+        }
         spin_unlock_irqrestore(&dev->lock, flags);
-        pr_warn("surgical_fpga: E-STOP / INTERLOCK TRIPPED! Cause=%u\n", cause);
-        break;
+        return 0;
     }
 
     case SURGICAL_IOC_RESET_INTERLOCK:
         spin_lock_irqsave(&dev->lock, flags);
-        dev->shutter_state = 0; // DROPPED_SAFE
-        dev->interlock_cause = 0; // NONE
-        dev->is_cleared = 1;
-        sync_bar0_status(dev);
+        if (!dev->is_emulated) {
+            uint32_t ctrl = sc_bar0_read32(dev, SURGICAL_REG_SYSTEM_CONTROL) & ~0x03U;
+            sc_bar0_write32(dev, SURGICAL_REG_MOTION_DISPLACEMENT_UM, 0U);
+            sc_bar0_write32(dev, SURGICAL_REG_WATCHDOG_HEARTBEAT, 1U);
+            sc_bar0_write32(dev, SURGICAL_REG_SYSTEM_CONTROL, ctrl | 0x04U);
+            dev->interlock_cause = sc_bar0_read32(dev, SURGICAL_REG_INTERLOCK_CAUSE);
+            dev->shutter_state   = sc_bar0_read32(dev, SURGICAL_REG_SHUTTER_STATE);
+            dev->is_cleared      = (dev->interlock_cause == 0U) ? 1U : 0U;
+        } else {
+            dev->shutter_state = 0;
+            dev->interlock_cause = 0;
+            dev->is_cleared = 1;
+            sync_emulated_bar0_status(dev);
+        }
         spin_unlock_irqrestore(&dev->lock, flags);
-        pr_info("surgical_fpga: Interlocks manually RESET and CLEARED\n");
-        break;
+        return 0;
 
     case SURGICAL_IOC_GET_STATUS: {
         struct surgical_driver_status status = {0};
         spin_lock_irqsave(&dev->lock, flags);
-        status.is_cleared = dev->is_cleared;
-        status.shutter_state = dev->shutter_state;
-        status.active_fault = dev->interlock_cause;
+        if (!dev->is_emulated) {
+            uint32_t st = sc_bar0_read32(dev, SURGICAL_REG_STATUS_FLAGS);
+            uint32_t cause = sc_bar0_read32(dev, SURGICAL_REG_INTERLOCK_CAUSE);
+            status.is_cleared                 = ((st & 0x04U) != 0U && cause == 0U) ? 1U : 0U;
+            status.shutter_state              = sc_bar0_read32(dev, SURGICAL_REG_SHUTTER_STATE);
+            status.active_fault               = cause;
+            status.queue_pending_commands     = sc_bar0_read32(dev, SURGICAL_REG_FIFO_DEPTH);
+        } else {
+            status.is_cleared                 = dev->is_cleared;
+            status.shutter_state              = dev->shutter_state;
+            status.active_fault               = dev->interlock_cause;
+            status.queue_pending_commands     = dev->galvo_count;
+        }
         status.last_heartbeat_timestamp_ns = dev->last_heartbeat_ns;
-        status.queue_pending_commands = 0;
-        status.irq_count = dev->irq_count;
+        status.irq_count                   = dev->irq_count;
         spin_unlock_irqrestore(&dev->lock, flags);
 
-        if (copy_to_user((void __user *)arg, &status, sizeof(status))) {
+        if (copy_to_user((void __user *)arg, &status, sizeof(status)))
             return -EFAULT;
-        }
-        break;
+        return 0;
     }
 
     case SURGICAL_IOC_DMA_START:
@@ -299,18 +440,16 @@ static long surgical_fpga_ioctl(struct file *filp, unsigned int cmd, unsigned lo
             dev->dma_slots_in_use = 0;
             dev->dma_dropped_count = 0;
             hrtimer_start(&dev->dma_timer, dev->dma_interval, HRTIMER_MODE_REL);
-            pr_info("surgical_fpga: PCIe DMA started (5ms B-scan period, ~102,400 A-scans/sec)\n");
         }
         spin_unlock_irqrestore(&dev->lock, flags);
-        break;
+        return 0;
 
     case SURGICAL_IOC_DMA_STOP:
         spin_lock_irqsave(&dev->lock, flags);
         dev->dma_active = false;
         spin_unlock_irqrestore(&dev->lock, flags);
         hrtimer_cancel(&dev->dma_timer);
-        pr_info("surgical_fpga: PCIe DMA stream stopped\n");
-        break;
+        return 0;
 
     case SURGICAL_IOC_DMA_GET_FRAME: {
         struct surgical_dma_frame_info info = {0};
@@ -319,107 +458,184 @@ static long surgical_fpga_ioctl(struct file *filp, unsigned int cmd, unsigned lo
             spin_unlock_irqrestore(&dev->lock, flags);
             return -EAGAIN;
         }
-        info.slot_index = dev->dma_tail_slot;
-        info.frame_index = dev->dma_slot_frame_indices[dev->dma_tail_slot];
-        info.timestamp_ns = dev->dma_slot_timestamps[dev->dma_tail_slot];
-        info.line_count = 512;
+        info.slot_index      = dev->dma_tail_slot;
+        info.frame_index     = dev->dma_slot_frame_indices[dev->dma_tail_slot];
+        info.timestamp_ns    = dev->dma_slot_timestamps[dev->dma_tail_slot];
+        info.line_count      = 512;
         info.pixels_per_line = 1024;
-        info.dropped_frames = dev->dma_dropped_count;
+        info.dropped_frames  = dev->dma_dropped_count;
         spin_unlock_irqrestore(&dev->lock, flags);
 
-        if (copy_to_user((void __user *)arg, &info, sizeof(info))) {
+        if (copy_to_user((void __user *)arg, &info, sizeof(info)))
             return -EFAULT;
-        }
-        break;
+        return 0;
     }
 
     case SURGICAL_IOC_DMA_RELEASE_FRAME: {
         uint32_t slot = 0;
-        if (copy_from_user(&slot, (void __user *)arg, sizeof(slot))) {
+        if (copy_from_user(&slot, (void __user *)arg, sizeof(slot)))
             return -EFAULT;
-        }
         spin_lock_irqsave(&dev->lock, flags);
         if (dev->dma_slots_in_use > 0 && slot == dev->dma_tail_slot) {
             dev->dma_tail_slot = (dev->dma_tail_slot + 1) % SURGICAL_DMA_RING_SLOTS;
             dev->dma_slots_in_use--;
         }
         spin_unlock_irqrestore(&dev->lock, flags);
-        break;
+        return 0;
     }
 
     case SURGICAL_IOC_SUBMIT_GALVO_BURST: {
-        struct surgical_galvo_burst burst;
+        struct surgical_galvo_burst *burst;
         uint32_t i;
-        if (copy_from_user(&burst, (void __user *)arg, sizeof(burst))) {
+        burst = kmalloc(sizeof(*burst), GFP_KERNEL);
+        if (!burst)
+            return -ENOMEM;
+        if (copy_from_user(burst, (void __user *)arg, sizeof(*burst))) {
+            kfree(burst);
             return -EFAULT;
         }
-        if (burst.count > 256) {
+        if (burst->count > 256) {
+            kfree(burst);
             return -EINVAL;
         }
 
         spin_lock_irqsave(&dev->lock, flags);
-        // Interlock check: if safety interlock is not cleared or fault tripped, disallow firing
-        if (!dev->is_cleared || dev->interlock_cause != 0) {
-            spin_unlock_irqrestore(&dev->lock, flags);
-            return -EPERM;
-        }
-
-        for (i = 0; i < burst.count; i++) {
-            struct surgical_galvo_cmd cmd = burst.commands[i];
-            dev->galvo_fifo[dev->galvo_head] = cmd;
-            dev->galvo_head = (dev->galvo_head + 1) % SURGICAL_GALVO_QUEUE_CAPACITY;
-            dev->galvo_count++;
-
-            // Hardware execution & crater depth logging
-            if (cmd.laser_gate) {
-                dev->energy_delivered_uj += 2; // ~2.5 uJ
-                dev->vaporized_voxels += 1;
-                if (dev->crater_depth_um < 3000) {
-                    dev->crater_depth_um += 1; // ~1.2 um per pulse
-                }
+        if (!dev->is_emulated) {
+            uint32_t st = sc_bar0_read32(dev, SURGICAL_REG_STATUS_FLAGS);
+            if ((st & 0x04U) == 0U) {
+                spin_unlock_irqrestore(&dev->lock, flags);
+                kfree(burst);
+                return -EPERM;
             }
-            dev->galvo_tail = (dev->galvo_tail + 1) % SURGICAL_GALVO_QUEUE_CAPACITY;
-            dev->galvo_count--;
-            dev->executed_galvo_cmds++;
+            for (i = 0; i < burst->count; i++) {
+                const struct surgical_galvo_cmd *c = &burst->commands[i];
+                uint64_t body = ((uint64_t)(uint16_t)c->x_counts) |
+                                ((uint64_t)(uint16_t)c->y_counts << 16) |
+                                ((uint64_t)(c->laser_gate ? 2U : 0U) << 32) |
+                                ((uint64_t)(c->laser_gate ? 1U : 0U) << 48) |
+                                ((uint64_t)(c->flags & 0x1U) << 49) |
+                                (1ULL << 50); /* xy2_ctrl = 001, phy_id = 0 */
+                uint64_t parity = (uint64_t)(hweight64(body) & 1ULL);
+                sc_push_frame64_locked(dev, (parity << 63) | body);
+            }
+        } else {
+            if (!dev->is_cleared || dev->interlock_cause != 0) {
+                spin_unlock_irqrestore(&dev->lock, flags);
+                kfree(burst);
+                return -EPERM;
+            }
+            for (i = 0; i < burst->count; i++) {
+                struct surgical_galvo_cmd c = burst->commands[i];
+                dev->galvo_fifo[dev->galvo_head] = c;
+                dev->galvo_head = (dev->galvo_head + 1) % SURGICAL_GALVO_QUEUE_CAPACITY;
+                if (c.laser_gate) {
+                    dev->energy_delivered_uj += 2;
+                    dev->vaporized_voxels += 1;
+                    if (dev->crater_depth_um < 3000)
+                        dev->crater_depth_um += 1;
+                }
+                dev->galvo_tail = (dev->galvo_tail + 1) % SURGICAL_GALVO_QUEUE_CAPACITY;
+                dev->executed_galvo_cmds++;
+            }
+            sync_emulated_bar0_status(dev);
         }
-        sync_bar0_status(dev);
         spin_unlock_irqrestore(&dev->lock, flags);
-        break;
+        kfree(burst);
+        return 0;
+    }
+
+    case SURGICAL_IOC_PUSH_FRAME64: {
+        uint64_t frame64 = 0;
+        if (copy_from_user(&frame64, (void __user *)arg, sizeof(frame64)))
+            return -EFAULT;
+        spin_lock_irqsave(&dev->lock, flags);
+        sc_push_frame64_locked(dev, frame64);
+        spin_unlock_irqrestore(&dev->lock, flags);
+        return 0;
+    }
+
+    case SURGICAL_IOC_PUSH_FRAME64_BURST: {
+        struct surgical_actuator_frame64_burst *fburst;
+        uint32_t i;
+        fburst = kmalloc(sizeof(*fburst), GFP_KERNEL);
+        if (!fburst)
+            return -ENOMEM;
+        if (copy_from_user(fburst, (void __user *)arg, sizeof(*fburst))) {
+            kfree(fburst);
+            return -EFAULT;
+        }
+        if (fburst->count > 256) {
+            kfree(fburst);
+            return -EINVAL;
+        }
+        spin_lock_irqsave(&dev->lock, flags);
+        for (i = 0; i < fburst->count; i++)
+            sc_push_frame64_locked(dev, fburst->frames[i]);
+        spin_unlock_irqrestore(&dev->lock, flags);
+        kfree(fburst);
+        return 0;
+    }
+
+    case SURGICAL_IOC_SET_PHY_MASK: {
+        uint32_t mask = 0;
+        if (copy_from_user(&mask, (void __user *)arg, sizeof(mask)))
+            return -EFAULT;
+        spin_lock_irqsave(&dev->lock, flags);
+        sc_bar0_write32(dev, SURGICAL_REG_ACTIVE_PHY_MASK, mask);
+        spin_unlock_irqrestore(&dev->lock, flags);
+        return 0;
+    }
+
+    case SURGICAL_IOC_UPDATE_SDF_SAFETY: {
+        struct surgical_sdf_safety_update upd;
+        if (copy_from_user(&upd, (void __user *)arg, sizeof(upd)))
+            return -EFAULT;
+        spin_lock_irqsave(&dev->lock, flags);
+        sc_bar0_write32(dev, SURGICAL_REG_SAFETY_FLOOR_UM, (uint32_t)upd.safety_floor_um);
+        sc_bar0_write32(dev, SURGICAL_REG_MIN_SDF_UM, (uint32_t)upd.min_sdf_um);
+        spin_unlock_irqrestore(&dev->lock, flags);
+        return 0;
     }
 
     case SURGICAL_IOC_GET_CRATER_TELEMETRY: {
         struct surgical_crater_telemetry telem = {0};
         spin_lock_irqsave(&dev->lock, flags);
-        telem.crater_depth_um = dev->crater_depth_um;
-        telem.energy_delivered_uj = dev->energy_delivered_uj;
-        telem.vaporized_voxels = dev->vaporized_voxels;
-        telem.executed_commands = dev->executed_galvo_cmds;
-        telem.queue_depth = dev->galvo_count;
-        spin_unlock_irqrestore(&dev->lock, flags);
-
-        if (copy_to_user((void __user *)arg, &telem, sizeof(telem))) {
-            return -EFAULT;
+        if (!dev->is_emulated) {
+            telem.crater_depth_um     = sc_bar0_read32(dev, SURGICAL_REG_CRATER_DEPTH_UM);
+            telem.energy_delivered_uj = sc_bar0_read32(dev, SURGICAL_REG_ENERGY_DELIVERED_UJ);
+            telem.vaporized_voxels    = sc_bar0_read32(dev, SURGICAL_REG_VAPORIZED_VOXELS);
+            telem.executed_commands   = sc_bar0_read32(dev, SURGICAL_REG_GALVO_QUEUE_TAIL);
+            telem.queue_depth         = sc_bar0_read32(dev, SURGICAL_REG_FIFO_DEPTH);
+        } else {
+            telem.crater_depth_um     = dev->crater_depth_um;
+            telem.energy_delivered_uj = dev->energy_delivered_uj;
+            telem.vaporized_voxels    = dev->vaporized_voxels;
+            telem.executed_commands   = dev->executed_galvo_cmds;
+            telem.queue_depth         = dev->galvo_count;
         }
-        break;
+        spin_unlock_irqrestore(&dev->lock, flags);
+
+        if (copy_to_user((void __user *)arg, &telem, sizeof(telem)))
+            return -EFAULT;
+        return 0;
     }
 
-    case SURGICAL_IOC_CLEAR_GALVO_QUEUE: {
+    case SURGICAL_IOC_CLEAR_GALVO_QUEUE:
         spin_lock_irqsave(&dev->lock, flags);
-        dev->galvo_head = 0;
-        dev->galvo_tail = 0;
-        dev->galvo_count = 0;
-        sync_bar0_status(dev);
+        if (!dev->is_emulated) {
+            sc_bar0_write32(dev, SURGICAL_REG_FIFO_CTRL, 0x01U);
+        } else {
+            dev->galvo_head = 0;
+            dev->galvo_tail = 0;
+            dev->galvo_count = 0;
+            sync_emulated_bar0_status(dev);
+        }
         spin_unlock_irqrestore(&dev->lock, flags);
-        break;
-    }
+        return 0;
 
     default:
-        pr_warn("surgical_fpga: Unknown ioctl 0x%x\n", cmd);
-        ret = -ENOTTY;
-        break;
+        return -ENOTTY;
     }
-
-    return ret;
 }
 
 static __poll_t surgical_fpga_poll(struct file *filp, struct poll_table_struct *wait) {
@@ -430,9 +646,8 @@ static __poll_t surgical_fpga_poll(struct file *filp, struct poll_table_struct *
     poll_wait(filp, &dev->irq_wait, wait);
 
     spin_lock_irqsave(&dev->lock, flags);
-    if (dev->irq_pending) {
+    if (dev->irq_pending)
         mask |= (EPOLLIN | EPOLLRDNORM);
-    }
     spin_unlock_irqrestore(&dev->lock, flags);
 
     return mask;
@@ -443,7 +658,9 @@ static ssize_t surgical_fpga_read(struct file *filp, char __user *buf, size_t co
     uint32_t event = 0;
     unsigned long flags;
 
-    if (count < sizeof(uint32_t)) return -EINVAL;
+    (void)f_pos;
+    if (count < sizeof(uint32_t))
+        return -EINVAL;
 
     spin_lock_irqsave(&dev->lock, flags);
     if (!dev->irq_pending && (filp->f_flags & O_NONBLOCK)) {
@@ -453,19 +670,17 @@ static ssize_t surgical_fpga_read(struct file *filp, char __user *buf, size_t co
 
     while (!dev->irq_pending) {
         spin_unlock_irqrestore(&dev->lock, flags);
-        if (wait_event_interruptible(dev->irq_wait, dev->irq_pending != 0)) {
+        if (wait_event_interruptible(dev->irq_wait, dev->irq_pending != 0))
             return -ERESTARTSYS;
-        }
         spin_lock_irqsave(&dev->lock, flags);
     }
 
     event = dev->irq_pending;
-    dev->irq_pending = 0; // Consume event
+    dev->irq_pending = 0;
     spin_unlock_irqrestore(&dev->lock, flags);
 
-    if (copy_to_user(buf, &event, sizeof(uint32_t))) {
+    if (copy_to_user(buf, &event, sizeof(uint32_t)))
         return -EFAULT;
-    }
 
     return sizeof(uint32_t);
 }
@@ -480,105 +695,298 @@ static const struct file_operations surgical_fops = {
     .read           = surgical_fpga_read,
 };
 
-static int __init surgical_fpga_init(void) {
+static int surgical_register_chrdev_node(struct surgical_fpga_dev *dev, struct device *parent) {
     int ret;
-    uint32_t *regs;
 
-    pr_info("surgical_fpga: Initializing SurgicalCore FPGA driver with 4MB DMA Ring...\n");
+    ret = alloc_chrdev_region(&dev->devt, 0, 1, SURGICAL_FPGA_DEV_NAME);
+    if (ret < 0)
+        return ret;
 
-    spin_lock_init(&g_dev.lock);
-    init_waitqueue_head(&g_dev.irq_wait);
-    g_dev.is_cleared = 1;
-    g_dev.shutter_state = 0;
-    g_dev.interlock_cause = 0;
+    cdev_init(&dev->cdev, &surgical_fops);
+    dev->cdev.owner = THIS_MODULE;
+    ret = cdev_add(&dev->cdev, dev->devt, 1);
+    if (ret < 0)
+        goto err_unreg;
 
-    // 1. Allocate page-aligned BAR0 window (64 KB)
-    g_dev.bar0_order = get_order(SURGICAL_FPGA_BAR0_SIZE);
-    g_dev.bar0_pages = alloc_pages(GFP_KERNEL | __GFP_ZERO, g_dev.bar0_order);
-    if (!g_dev.bar0_pages) {
-        pr_err("surgical_fpga: Failed to allocate BAR0 memory\n");
-        return -ENOMEM;
-    }
-    g_dev.bar0_virt = page_address(g_dev.bar0_pages);
-
-    // 2. Allocate contiguous PCIe DMA Ring Buffer (4 MB = 4 slots * 1 MB)
-    g_dev.dma_order = get_order(SURGICAL_DMA_TOTAL_SIZE);
-    g_dev.dma_pages = alloc_pages(GFP_KERNEL | __GFP_ZERO | __GFP_COMP, g_dev.dma_order);
-    if (!g_dev.dma_pages) {
-        pr_err("surgical_fpga: Failed to allocate 4MB DMA buffer memory\n");
-        __free_pages(g_dev.bar0_pages, g_dev.bar0_order);
-        return -ENOMEM;
-    }
-    g_dev.dma_virt = page_address(g_dev.dma_pages);
-
-    // Initialize DMA hrtimer: 5 ms per B-scan (~200 B-scans/sec = 102,400 A-scans/sec)
-    hrtimer_init(&g_dev.dma_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-    g_dev.dma_timer.function = surgical_dma_timer_cb;
-    g_dev.dma_interval = ms_to_ktime(5);
-
-    // Initialize register values
-    regs = (uint32_t *)g_dev.bar0_virt;
-    regs[SURGICAL_REG_MAGIC_ID / 4] = SURGICAL_FPGA_MAGIC_VAL;
-    regs[SURGICAL_REG_FIRMWARE_VERSION / 4] = SURGICAL_FPGA_FW_VER_VAL;
-    sync_bar0_status(&g_dev);
-
-    // Dynamic major/minor allocation
-    ret = alloc_chrdev_region(&g_dev.devt, 0, 1, SURGICAL_FPGA_DEV_NAME);
-    if (ret < 0) {
-        pr_err("surgical_fpga: alloc_chrdev_region failed: %d\n", ret);
-        goto free_dma;
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
+    dev->class = class_create("surgical_fpga");
+#else
+    dev->class = class_create(THIS_MODULE, "surgical_fpga");
+#endif
+    if (IS_ERR(dev->class)) {
+        ret = PTR_ERR(dev->class);
+        goto err_cdev;
     }
 
-    cdev_init(&g_dev.cdev, &surgical_fops);
-    g_dev.cdev.owner = THIS_MODULE;
-    ret = cdev_add(&g_dev.cdev, g_dev.devt, 1);
-    if (ret < 0) {
-        pr_err("surgical_fpga: cdev_add failed: %d\n", ret);
-        goto unregister_chrdev;
+    dev->device = device_create(dev->class, parent, dev->devt, dev, SURGICAL_FPGA_DEV_NAME);
+    if (IS_ERR(dev->device)) {
+        ret = PTR_ERR(dev->device);
+        goto err_class;
     }
 
-    // Kernel 6.4+ class_create takes 1 argument
-    g_dev.class = class_create("surgical_fpga");
-    if (IS_ERR(g_dev.class)) {
-        ret = PTR_ERR(g_dev.class);
-        pr_err("surgical_fpga: class_create failed: %d\n", ret);
-        goto del_cdev;
-    }
-
-    g_dev.device = device_create(g_dev.class, NULL, g_dev.devt, NULL, SURGICAL_FPGA_DEV_NAME);
-    if (IS_ERR(g_dev.device)) {
-        ret = PTR_ERR(g_dev.device);
-        pr_err("surgical_fpga: device_create failed: %d\n", ret);
-        goto destroy_class;
-    }
-
-    pr_info("surgical_fpga: Loaded successfully with 4MB DMA ring. Node: /dev/%s\n", SURGICAL_FPGA_DEV_NAME);
+    dev->chrdev_ready = true;
     return 0;
 
-destroy_class:
-    class_destroy(g_dev.class);
-del_cdev:
-    cdev_del(&g_dev.cdev);
-unregister_chrdev:
-    unregister_chrdev_region(g_dev.devt, 1);
-free_dma:
-    __free_pages(g_dev.dma_pages, g_dev.dma_order);
-    __free_pages(g_dev.bar0_pages, g_dev.bar0_order);
+err_class:
+    class_destroy(dev->class);
+err_cdev:
+    cdev_del(&dev->cdev);
+err_unreg:
+    unregister_chrdev_region(dev->devt, 1);
     return ret;
 }
 
+static void surgical_unregister_chrdev_node(struct surgical_fpga_dev *dev) {
+    if (!dev->chrdev_ready)
+        return;
+    device_destroy(dev->class, dev->devt);
+    class_destroy(dev->class);
+    cdev_del(&dev->cdev);
+    unregister_chrdev_region(dev->devt, 1);
+    dev->chrdev_ready = false;
+}
+
+/* =========================================================================
+ * Real Linux PCIe Endpoint Probe / Remove (Xilinx Artix-7 0x10EE:0x7024)
+ * ========================================================================= */
+static const struct pci_device_id surgical_pci_tbl[] = {
+    { PCI_DEVICE_SUB(SURGICAL_PCI_VENDOR_XILINX, SURGICAL_PCI_DEVICE_ARTIX7,
+                     SURGICAL_PCI_SUBVENDOR_BOGGS, SURGICAL_PCI_SUBDEVICE_SC200) },
+    { PCI_DEVICE(SURGICAL_PCI_VENDOR_XILINX, SURGICAL_PCI_DEVICE_ARTIX7) },
+    { 0, }
+};
+MODULE_DEVICE_TABLE(pci, surgical_pci_tbl);
+
+static int surgical_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent) {
+    struct surgical_fpga_dev *dev = &g_dev;
+    uint32_t magic;
+    uint32_t fw_ver;
+    int ret;
+
+    (void)ent;
+    memset(dev, 0, sizeof(*dev));
+    spin_lock_init(&dev->lock);
+    init_waitqueue_head(&dev->irq_wait);
+    dev->pdev        = pdev;
+    dev->is_emulated = false;
+    dev->msi_irq     = -1;
+
+    ret = pci_enable_device(pdev);
+    if (ret) {
+        dev_err(&pdev->dev, "pci_enable_device failed: %d\n", ret);
+        return ret;
+    }
+
+    ret = pci_request_regions(pdev, "surgical_fpga");
+    if (ret) {
+        dev_err(&pdev->dev, "pci_request_regions failed: %d\n", ret);
+        goto err_disable;
+    }
+
+    pci_set_master(pdev);
+
+    ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
+    if (ret) {
+        ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+        if (ret) {
+            dev_err(&pdev->dev, "Failed to configure PCIe DMA mask: %d\n", ret);
+            goto err_regions;
+        }
+    }
+
+    dev->bar0_phys = pci_resource_start(pdev, 0);
+    dev->bar0_len  = pci_resource_len(pdev, 0);
+    if (!dev->bar0_phys || dev->bar0_len < SURGICAL_FPGA_BAR0_HW_SIZE) {
+        dev_err(&pdev->dev, "Invalid PCIe BAR0 resource (len=%llu)\n",
+                (unsigned long long)dev->bar0_len);
+        ret = -ENODEV;
+        goto err_regions;
+    }
+
+    dev->bar0_iomem = pci_iomap(pdev, 0, SURGICAL_FPGA_BAR0_HW_SIZE);
+    if (!dev->bar0_iomem) {
+        dev_err(&pdev->dev, "pci_iomap(BAR0, 4096) failed\n");
+        ret = -ENOMEM;
+        goto err_regions;
+    }
+
+    magic  = sc_bar0_read32(dev, SURGICAL_REG_MAGIC_ID);
+    fw_ver = sc_bar0_read32(dev, SURGICAL_REG_FIRMWARE_VERSION);
+    if (magic != SURGICAL_FPGA_MAGIC_VAL) {
+        dev_err(&pdev->dev, "BAR0 Magic ID mismatch: got 0x%08x, expected 0x%08x\n",
+                magic, SURGICAL_FPGA_MAGIC_VAL);
+        ret = -ENODEV;
+        goto err_iounmap;
+    }
+
+    dev->dma_virt = dma_alloc_coherent(&pdev->dev, SURGICAL_DMA_TOTAL_SIZE,
+                                       &dev->dma_handle, GFP_KERNEL);
+    if (!dev->dma_virt) {
+        dev_err(&pdev->dev, "dma_alloc_coherent(4MB) failed\n");
+        ret = -ENOMEM;
+        goto err_iounmap;
+    }
+
+    ret = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_MSI | PCI_IRQ_LEGACY);
+    if (ret < 0) {
+        dev_err(&pdev->dev, "pci_alloc_irq_vectors failed: %d\n", ret);
+        goto err_dma;
+    }
+
+    dev->msi_irq = pci_irq_vector(pdev, 0);
+    ret = request_irq(dev->msi_irq, surgical_fpga_msi_isr, 0,
+                      SURGICAL_FPGA_DEV_NAME, dev);
+    if (ret) {
+        dev_err(&pdev->dev, "request_irq(%d) failed: %d\n", dev->msi_irq, ret);
+        dev->msi_irq = -1;
+        goto err_irq_vecs;
+    }
+
+    hrtimer_init(&dev->dma_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+    dev->dma_timer.function = surgical_dma_timer_cb;
+    dev->dma_interval       = ms_to_ktime(5);
+
+    ret = surgical_register_chrdev_node(dev, &pdev->dev);
+    if (ret)
+        goto err_req_irq;
+
+    pci_set_drvdata(pdev, dev);
+    g_pci_device_probed = true;
+    dev_info(&pdev->dev,
+             "SurgicalCore Artix-7 PCIe BAR0 (0x%llx, FW 0x%08x), MSI IRQ %d & 4MB Coherent DMA online\n",
+             (unsigned long long)dev->bar0_phys, fw_ver, dev->msi_irq);
+    return 0;
+
+err_req_irq:
+    hrtimer_cancel(&dev->dma_timer);
+    if (dev->msi_irq >= 0)
+        free_irq(dev->msi_irq, dev);
+err_irq_vecs:
+    pci_free_irq_vectors(pdev);
+err_dma:
+    dma_free_coherent(&pdev->dev, SURGICAL_DMA_TOTAL_SIZE, dev->dma_virt, dev->dma_handle);
+err_iounmap:
+    pci_iounmap(pdev, dev->bar0_iomem);
+err_regions:
+    pci_release_regions(pdev);
+err_disable:
+    pci_disable_device(pdev);
+    return ret;
+}
+
+static void surgical_pci_remove(struct pci_dev *pdev) {
+    struct surgical_fpga_dev *dev = pci_get_drvdata(pdev);
+    if (!dev)
+        return;
+
+    /* Fail-safe disarm before unmapping BAR0 */
+    sc_bar0_write32(dev, SURGICAL_REG_SYSTEM_CONTROL, 0U);
+    hrtimer_cancel(&dev->dma_timer);
+    surgical_unregister_chrdev_node(dev);
+
+    if (dev->msi_irq >= 0)
+        free_irq(dev->msi_irq, dev);
+    pci_free_irq_vectors(pdev);
+    if (dev->dma_virt)
+        dma_free_coherent(&pdev->dev, SURGICAL_DMA_TOTAL_SIZE, dev->dma_virt, dev->dma_handle);
+    if (dev->bar0_iomem)
+        pci_iounmap(pdev, dev->bar0_iomem);
+    pci_release_regions(pdev);
+    pci_disable_device(pdev);
+    g_pci_device_probed = false;
+}
+
+static struct pci_driver surgical_pci_driver = {
+    .name     = "surgical_fpga_pci",
+    .id_table = surgical_pci_tbl,
+    .probe    = surgical_pci_probe,
+    .remove   = surgical_pci_remove,
+};
+
+/* =========================================================================
+ * Explicit CI Emulation Fallback (ONLY when emulate_without_hw=1 & no PCIe)
+ * ========================================================================= */
+static int surgical_init_emulated_fallback(struct surgical_fpga_dev *dev) {
+    uint32_t *regs;
+    int ret;
+
+    memset(dev, 0, sizeof(*dev));
+    spin_lock_init(&dev->lock);
+    init_waitqueue_head(&dev->irq_wait);
+    dev->is_emulated = true;
+    dev->is_cleared  = 1;
+
+    dev->bar0_order = get_order(SURGICAL_FPGA_BAR0_SIZE);
+    dev->bar0_pages = alloc_pages(GFP_KERNEL | __GFP_ZERO, dev->bar0_order);
+    if (!dev->bar0_pages)
+        return -ENOMEM;
+    dev->bar0_virt = page_address(dev->bar0_pages);
+
+    dev->dma_order = get_order(SURGICAL_DMA_TOTAL_SIZE);
+    dev->dma_pages = alloc_pages(GFP_KERNEL | __GFP_ZERO | __GFP_COMP, dev->dma_order);
+    if (!dev->dma_pages) {
+        __free_pages(dev->bar0_pages, dev->bar0_order);
+        return -ENOMEM;
+    }
+    dev->dma_virt = page_address(dev->dma_pages);
+
+    hrtimer_init(&dev->dma_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+    dev->dma_timer.function = surgical_dma_timer_cb;
+    dev->dma_interval       = ms_to_ktime(5);
+
+    regs = (uint32_t *)dev->bar0_virt;
+    regs[SURGICAL_REG_MAGIC_ID / 4]            = SURGICAL_FPGA_MAGIC_VAL;
+    regs[SURGICAL_REG_FIRMWARE_VERSION / 4]    = SURGICAL_FPGA_FW_VER_VAL;
+    regs[SURGICAL_REG_PNEUMATIC_CH0_MMHG / 4]  = 260U;
+    regs[SURGICAL_REG_PNEUMATIC_CH1_MMHG / 4]  = 252U;
+    regs[SURGICAL_REG_PNEUMATIC_CH2_MMHG / 4]  = 248U;
+    regs[SURGICAL_REG_PNEUMATIC_CH3_MMHG / 4]  = 256U;
+    regs[SURGICAL_REG_DRY_PURGE_MLPM / 4]      = 1400U;
+    regs[SURGICAL_REG_MOTION_LIMIT_UM / 4]     = 100U;
+    regs[SURGICAL_REG_MANIFOLD_VENT_ALLOW / 4] = 1U;
+    regs[SURGICAL_REG_MIN_SDF_UM / 4]          = 10000U;
+    regs[SURGICAL_REG_ACTIVE_PHY_MASK / 4]     = 0x0000003FU;
+    sync_emulated_bar0_status(dev);
+
+    ret = surgical_register_chrdev_node(dev, NULL);
+    if (ret) {
+        __free_pages(dev->dma_pages, dev->dma_order);
+        __free_pages(dev->bar0_pages, dev->bar0_order);
+        return ret;
+    }
+
+    pr_warn("surgical_fpga: Running in CI EMULATION FALLBACK mode (emulate_without_hw=1, no PCIe silicon)\n");
+    return 0;
+}
+
+static int __init surgical_fpga_init(void) {
+    int ret = pci_register_driver(&surgical_pci_driver);
+    if (ret)
+        return ret;
+    g_pci_driver_registered = true;
+
+    if (!g_pci_device_probed && emulate_without_hw) {
+        ret = surgical_init_emulated_fallback(&g_dev);
+        if (ret) {
+            pci_unregister_driver(&surgical_pci_driver);
+            g_pci_driver_registered = false;
+            return ret;
+        }
+    }
+    return 0;
+}
+
 static void __exit surgical_fpga_exit(void) {
-    pr_info("surgical_fpga: Unloading SurgicalCore FPGA driver...\n");
-
-    hrtimer_cancel(&g_dev.dma_timer);
-    device_destroy(g_dev.class, g_dev.devt);
-    class_destroy(g_dev.class);
-    cdev_del(&g_dev.cdev);
-    unregister_chrdev_region(g_dev.devt, 1);
-    __free_pages(g_dev.dma_pages, g_dev.dma_order);
-    __free_pages(g_dev.bar0_pages, g_dev.bar0_order);
-
-    pr_info("surgical_fpga: Driver and 4MB DMA ring unloaded cleanly.\n");
+    if (g_dev.is_emulated && g_dev.chrdev_ready) {
+        hrtimer_cancel(&g_dev.dma_timer);
+        surgical_unregister_chrdev_node(&g_dev);
+        if (g_dev.dma_pages)
+            __free_pages(g_dev.dma_pages, g_dev.dma_order);
+        if (g_dev.bar0_pages)
+            __free_pages(g_dev.bar0_pages, g_dev.bar0_order);
+    }
+    if (g_pci_driver_registered)
+        pci_unregister_driver(&surgical_pci_driver);
 }
 
 module_init(surgical_fpga_init);

@@ -56,18 +56,52 @@ struct FrozenFaultLedgerEntry {
     std::string                    ecdsa_p256_sig_hex;  // OpenSSL ECDSA P-256 signature over H_k
 };
 
+struct WalRecoveryReport {
+    bool                                valid{false};
+    std::string                         error_reason;
+    uint64_t                            recovered_frames{0};
+    uint64_t                            recovered_checkpoints{0};
+    std::string                         device_pubkey_pem;
+    std::string                         tip_chain_hash_sha256;
+    std::vector<BlackBox524BFrame>      tail_ring_frames;
+    std::vector<FrozenFaultLedgerEntry> ledger_entries;
+};
+
 class BlackBox524BRecorder {
 public:
     static constexpr size_t   kRingCapacity = 4096;
     static constexpr uint32_t kZeroPhiMagic = 0x5A504849U; // "ZPHI"
+    static constexpr uint32_t kWalRecordMagic = 0x34323557U; // "W524"
 
     BlackBox524BRecorder();
-    ~BlackBox524BRecorder() = default;
+    ~BlackBox524BRecorder();
 
     BlackBox524BRecorder(const BlackBox524BRecorder&) = delete;
     BlackBox524BRecorder& operator=(const BlackBox524BRecorder&) = delete;
 
-    /// Lock-free hot-path frame recording into pre-allocated 4,096-frame circular buffer (0 heap allocs).
+    /// Loads an AES-256-GCM hardware-KEK-sealed ECDSA P-256 device identity key from disk,
+    /// or seals the current device keypair if `sealed_key_path` does not yet exist (mode 0600 + fsync).
+    bool load_or_seal_identity_key(
+        const std::string& sealed_key_path,
+        const std::array<uint8_t, 32>& kek);
+
+    /// Enables crash-safe append-only POSIX NVMe Write-Ahead Log (O_CREAT | O_RDWR | O_APPEND, 0600).
+    /// Immediately fsyncs on any SAF-01 interlock fault frame (when fsync_on_fault == true) and every checkpoint.
+    bool enable_persistent_wal(const std::string& wal_filepath, bool fsync_on_fault = true);
+    void disable_persistent_wal() noexcept;
+    [[nodiscard]] bool is_persistent_wal_enabled() const noexcept;
+    bool sync_wal() noexcept;
+
+    /// Recovers and cryptographically verifies an on-disk WAL journal (frame CRC-32, SHA-256 chain & ECDSA P-256).
+    [[nodiscard]] static bool recover_and_verify_wal(
+        const std::string& wal_filepath,
+        WalRecoveryReport& out_report,
+        const std::string& expected_pubkey_pem = {});
+
+    /// Reloads a verified WAL journal into this recorder instance across process restarts and optionally resumes appending.
+    bool recover_from_wal(const std::string& wal_filepath, bool continue_appending = true, bool fsync_on_fault = true);
+
+    /// Lock-free hot-path frame recording into pre-allocated 4,096-frame circular buffer (per-slot sequence lock).
     void record_frame(BlackBox524BFrame frame) noexcept;
 
     /// Convenience helper sampling live BAR0 state from IFPGABus into a Zero-PHI 64-byte frame.
@@ -83,13 +117,16 @@ public:
         uint32_t loop_latency_us) noexcept;
 
     [[nodiscard]] uint64_t total_frames_recorded() const noexcept {
-        return write_seq_.load(std::memory_order_acquire);
+        return published_seq_.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] size_t current_window_size() const noexcept;
 
+    /// Atomically reads a committed slot using per-slot sequence-lock consistency check (never returns a torn frame).
+    [[nodiscard]] bool try_read_slot_consistent(size_t slot_idx, BlackBox524BFrame& out_frame) const noexcept;
+
     /// Freezes the current circular buffer window, hashes H_k = SHA256(H_{k-1} || window_bytes || hazard_id),
-    /// signs H_k with OpenSSL ECDSA P-256, and appends an immutable forensic record to the ledger.
+    /// signs H_k with OpenSSL ECDSA P-256, and appends an immutable forensic record to the ledger (and WAL).
     FrozenFaultLedgerEntry freeze_fault_window(const std::string& iso14971_hazard_id);
 
     /// Re-verifies every frame CRC-32, every SHA-256 chain link H_k, and every OpenSSL ECDSA P-256 signature.
@@ -101,8 +138,10 @@ public:
     [[nodiscard]] const std::string& device_public_key_pem() const noexcept { return pubkey_pem_; }
     [[nodiscard]] std::vector<FrozenFaultLedgerEntry> get_ledger_snapshot() const;
 
+#ifdef SURGICAL_CORE_TEST_HOOKS
     /// Test-only audit hook to simulate post-hoc tampering of a frozen ledger entry.
     bool tamper_ledger_entry_for_audit_test(size_t entry_idx, int32_t forged_min_sdf_um);
+#endif
 
     [[nodiscard]] static uint32_t compute_frame_crc32(const BlackBox524BFrame& frame) noexcept;
     [[nodiscard]] static bool verify_frame_crc32(const BlackBox524BFrame& frame) noexcept;
@@ -114,7 +153,13 @@ public:
 
 private:
     alignas(64) std::array<BlackBox524BFrame, kRingCapacity> ring_{};
-    alignas(64) std::atomic<uint64_t> write_seq_{0};
+    alignas(64) std::array<std::atomic<uint64_t>, kRingCapacity> slot_commit_seq_{};
+    alignas(64) std::atomic<uint64_t> ticket_seq_{0};
+    alignas(64) std::atomic<uint64_t> published_seq_{0};
+
+    std::atomic<int>  wal_fd_{-1};
+    std::atomic<bool> wal_fsync_on_fault_{true};
+    std::string       wal_filepath_;
 
     mutable std::mutex ledger_mutex_;
     std::string privkey_pem_;
@@ -122,6 +167,7 @@ private:
     std::vector<FrozenFaultLedgerEntry> ledger_;
 
     [[nodiscard]] std::string sign_ecdsa_p256_hex(const std::string& payload) const;
+    bool append_wal_record_raw(uint16_t record_type, const void* payload, uint32_t payload_bytes, bool do_fsync) noexcept;
 };
 
 } // namespace SurgicalCore::Safety

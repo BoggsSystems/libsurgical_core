@@ -8,13 +8,20 @@
 #include <QJsonObject>
 #include <QTimer>
 #include <arpa/inet.h>
+#include <csignal>
+#include <cstdlib>
+#include <fstream>
 #include <iostream>
 #include <netdb.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
 #include <sstream>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include "cockpit_factory.hpp"
+#include "onnx_container_guard.hpp"
 #include "safety_factory.hpp"
 #include "core/iec62304_state_machine.hpp"
 #include "encrypted_local_store.hpp"
@@ -30,14 +37,35 @@ using namespace SurgicalCore::HAL;
 
 namespace {
 
+struct TlsClientConfig {
+    bool use_tls{false};
+    std::string ca_cert_path;
+    std::string client_cert_path;
+    std::string client_key_path;
+    std::string ca_cert_pem;
+    std::string pinned_signer_pubkey_pem;
+};
+
+std::string read_text_file(const std::string& path) {
+    if (path.empty()) return {};
+    std::ifstream f(path, std::ios::in | std::ios::binary);
+    if (!f.is_open()) return {};
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
 bool http_request(
     const std::string& host,
     uint16_t port,
     const std::string& method,
     const std::string& path,
     const std::string& body,
+    const TlsClientConfig& tls_cfg,
     int& out_status,
     std::string& out_body) {
+    std::signal(SIGPIPE, SIG_IGN);
+
     addrinfo hints{};
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
@@ -51,6 +79,16 @@ bool http_request(
         ::freeaddrinfo(res);
         return false;
     }
+#ifdef SO_NOSIGPIPE
+    int one = 1;
+    ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    timeval tv{};
+    tv.tv_sec = 2;
+    tv.tv_usec = 0;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
     if (::connect(fd, res->ai_addr, res->ai_addrlen) < 0) {
         ::close(fd);
         ::freeaddrinfo(res);
@@ -66,15 +104,81 @@ bool http_request(
         << "Connection: close\r\n\r\n"
         << body;
     const std::string wire = req.str();
-    ::send(fd, wire.data(), wire.size(), 0);
-
     std::string raw;
-    char buf[4096];
-    ssize_t n = 0;
-    while ((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) {
-        raw.append(buf, static_cast<size_t>(n));
+
+    if (tls_cfg.use_tls) {
+        SSL_CTX* ctx = SSL_CTX_new(TLS_client_method());
+        if (!ctx) {
+            ::close(fd);
+            return false;
+        }
+        SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION);
+        if (!tls_cfg.ca_cert_path.empty()) {
+            SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
+            if (SSL_CTX_load_verify_locations(ctx, tls_cfg.ca_cert_path.c_str(), nullptr) != 1) {
+                SSL_CTX_free(ctx);
+                ::close(fd);
+                return false;
+            }
+        }
+        if (!tls_cfg.client_cert_path.empty() && !tls_cfg.client_key_path.empty()) {
+            if (SSL_CTX_use_certificate_file(ctx, tls_cfg.client_cert_path.c_str(), SSL_FILETYPE_PEM) != 1 ||
+                SSL_CTX_use_PrivateKey_file(ctx, tls_cfg.client_key_path.c_str(), SSL_FILETYPE_PEM) != 1 ||
+                SSL_CTX_check_private_key(ctx) != 1) {
+                SSL_CTX_free(ctx);
+                ::close(fd);
+                return false;
+            }
+        }
+
+        SSL* ssl = SSL_new(ctx);
+        if (!ssl) {
+            SSL_CTX_free(ctx);
+            ::close(fd);
+            return false;
+        }
+        SSL_set_fd(ssl, fd);
+        SSL_set_tlsext_host_name(ssl, host.c_str());
+
+        if (SSL_connect(ssl) != 1) {
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+            ::close(fd);
+            return false;
+        }
+        if (!tls_cfg.ca_cert_path.empty() && SSL_get_verify_result(ssl) != X509_V_OK) {
+            SSL_shutdown(ssl);
+            SSL_free(ssl);
+            SSL_CTX_free(ctx);
+            ::close(fd);
+            return false;
+        }
+
+        size_t sent = 0;
+        while (sent < wire.size()) {
+            const int w = SSL_write(ssl, wire.data() + sent, static_cast<int>(wire.size() - sent));
+            if (w <= 0) break;
+            sent += static_cast<size_t>(w);
+        }
+
+        char buf[4096];
+        int n = 0;
+        while ((n = SSL_read(ssl, buf, sizeof(buf))) > 0) {
+            raw.append(buf, static_cast<size_t>(n));
+        }
+        SSL_shutdown(ssl);
+        SSL_free(ssl);
+        SSL_CTX_free(ctx);
+        ::close(fd);
+    } else {
+        ::send(fd, wire.data(), wire.size(), 0);
+        char buf[4096];
+        ssize_t n = 0;
+        while ((n = ::recv(fd, buf, sizeof(buf), 0)) > 0) {
+            raw.append(buf, static_cast<size_t>(n));
+        }
+        ::close(fd);
     }
-    ::close(fd);
 
     const size_t hdr_end = raw.find("\r\n\r\n");
     if (hdr_end == std::string::npos) return false;
@@ -220,19 +324,38 @@ int main(int argc, char* argv[]) {
     std::cout << "[GUI] SurgicalCore Cockpit GUI successfully launched on macOS with "
               << engine.rootObjects().size() << " root window(s)." << std::endl;
 
-    // Optional plug-and-play Biomed Workstation registration, SCES cache & ECDSA packet sync
+    // Optional plug-and-play Biomed Workstation registration, SCES cache, mTLS :8443 & Root-CA verified packet sync
     std::string biomed_host = "127.0.0.1";
     uint16_t biomed_port = 8443;
     std::string cart_id = "CART-01";
+    std::string dicom_import_path;
     bool enable_biomed_sync = false;
     bool require_provisioning = false;
     bool clear_cache = false;
+
+    TlsClientConfig tls_cfg{};
+    if (const char* env_ca = std::getenv("SURGICAL_APPLIANCE_CA_CERT")) {
+        tls_cfg.ca_cert_path = env_ca;
+    }
+    if (const char* env_cert = std::getenv("SURGICAL_APPLIANCE_CLIENT_CERT")) {
+        tls_cfg.client_cert_path = env_cert;
+    }
+    if (const char* env_key = std::getenv("SURGICAL_APPLIANCE_CLIENT_KEY")) {
+        tls_cfg.client_key_path = env_key;
+    }
+    if (const char* env_pin = std::getenv("SURGICAL_PINNED_SIGNER_PUBKEY")) {
+        tls_cfg.pinned_signer_pubkey_pem = read_text_file(env_pin);
+    }
+
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--biomed-url" && i + 1 < argc) {
             enable_biomed_sync = true;
             require_provisioning = true;
             std::string url = argv[++i];
+            if (url.rfind("https://", 0) == 0) {
+                tls_cfg.use_tls = true;
+            }
             const size_t scheme = url.find("://");
             if (scheme != std::string::npos) url = url.substr(scheme + 3);
             const size_t colon = url.find(':');
@@ -242,6 +365,14 @@ int main(int argc, char* argv[]) {
             } else if (!url.empty()) {
                 biomed_host = url;
             }
+        } else if (arg == "--ca-cert" && i + 1 < argc) {
+            tls_cfg.ca_cert_path = argv[++i];
+        } else if (arg == "--client-cert" && i + 1 < argc) {
+            tls_cfg.client_cert_path = argv[++i];
+        } else if (arg == "--client-key" && i + 1 < argc) {
+            tls_cfg.client_key_path = argv[++i];
+        } else if (arg == "--dicom-volume" && i + 1 < argc) {
+            dicom_import_path = argv[++i];
         } else if (arg == "--cart-id" && i + 1 < argc) {
             cart_id = argv[++i];
         } else if (arg == "--require-provisioning") {
@@ -250,6 +381,25 @@ int main(int argc, char* argv[]) {
             clear_cache = true;
         }
     }
+
+    if (!tls_cfg.ca_cert_path.empty()) {
+        tls_cfg.use_tls = true;
+        tls_cfg.ca_cert_pem = read_text_file(tls_cfg.ca_cert_path);
+        if (!tls_cfg.ca_cert_pem.empty()) {
+            SurgicalCore::AI::OnnxContainerGuard::enroll_trusted_signer_pubkey_pem(tls_cfg.ca_cert_pem);
+            SurgicalCore::AI::OnnxContainerGuard::set_require_pinned_authority(true);
+        }
+    }
+    if (!dicom_import_path.empty()) {
+        (void)mpr_provider->load_dicom_part10_volume(dicom_import_path);
+    }
+
+    // Continuous live multi-frame 3D MPR sensor streaming timer (10 Hz UI slice refresh)
+    auto* live_mpr_timer = new QTimer(&app);
+    QObject::connect(live_mpr_timer, &QTimer::timeout, [mpr_provider]() {
+        (void)mpr_provider->advance_live_stream_frame();
+    });
+    live_mpr_timer->start(100);
 
     auto local_store = std::make_shared<SurgicalCore::AdminPortal::EncryptedLocalStore>();
     if (clear_cache) {
@@ -274,9 +424,36 @@ int main(int argc, char* argv[]) {
             auth.timestamp_ns = static_cast<uint64_t>(obj.value("issued_timestamp_ns").toVariant().toULongLong());
         }
         auth.cryptographic_signature = hex_to_bytes(obj.value("signature_hex").toString().toStdString());
-        const std::string pub_pem = obj.value("signer_public_key_pem").toString().toStdString();
+        const std::string raw_pub_pem = obj.value("signer_public_key_pem").toString().toStdString();
+        const std::string signer_cert_pem = obj.value("signer_cert_pem").toString().toStdString();
 
-        if (!IEC62304StateMachine::verify_authorization_signature(auth, pub_pem)) {
+        std::string trusted_pub_pem;
+        const bool enforce_ca_pinning =
+            !tls_cfg.ca_cert_pem.empty() || !tls_cfg.pinned_signer_pubkey_pem.empty();
+        if (enforce_ca_pinning) {
+            // Production mTLS / Root-CA mode: NEVER trust an unverified plaintext signer_public_key_pem.
+            if (!tls_cfg.ca_cert_pem.empty() && !signer_cert_pem.empty()) {
+                std::string extracted_leaf_pub;
+                if (SurgicalCore::AI::OnnxContainerGuard::verify_x509_cert_signed_by_authority(
+                        signer_cert_pem, tls_cfg.ca_cert_pem, &extracted_leaf_pub)) {
+                    trusted_pub_pem = extracted_leaf_pub;
+                }
+            }
+            if (trusted_pub_pem.empty() && !tls_cfg.pinned_signer_pubkey_pem.empty()) {
+                trusted_pub_pem = tls_cfg.pinned_signer_pubkey_pem;
+            }
+            if (trusted_pub_pem.empty()) {
+                std::cerr << "[CartSync] Uncertified signer key rejected — Root-CA X.509 chain required!\n";
+                workflow_vm.updateBiomedProgress(
+                    true, true, true, QStringLiteral("PACKET REJECTED — UNTRUSTED SIGNER AUTHORITY"));
+                return false;
+            }
+        } else {
+            // Explicit local development fallback when SURGICAL_APPLIANCE_CA_CERT is unconfigured
+            trusted_pub_pem = raw_pub_pem;
+        }
+
+        if (!IEC62304StateMachine::verify_authorization_signature(auth, trusted_pub_pem)) {
             std::cerr << "[CartSync] ECDSA signature verification FAILED — rejecting packet!\n";
             workflow_vm.updateBiomedProgress(true, true, true, QStringLiteral("PACKET REJECTED — ECDSA SIGNATURE MISMATCH"));
             return false;
@@ -367,7 +544,7 @@ int main(int argc, char* argv[]) {
                      << "\"firmware_version\":\"v1.0.0\","
                      << "\"surgical_state\":\"" << state_str << "\","
                      << "\"active_packet_sha256\":\"" << *active_sha << "\"}";
-                if (http_request(biomed_host, biomed_port, "POST", "/api/v1/carts/register", body.str(), status, resp) && status == 200) {
+                if (http_request(biomed_host, biomed_port, "POST", "/api/v1/carts/register", body.str(), tls_cfg, status, resp) && status == 200) {
                     *registered = true;
                     workflow_vm.updateBiomedProgress(true, false, false, QStringLiteral("REGISTERED — AWAITING BIOMED WIZARD"));
                     std::cout << "[CartSync] Registered " << cart_id << " with Biomed Workstation (FPGA=" << magic_str << ")\n";
@@ -379,7 +556,7 @@ int main(int argc, char* argv[]) {
             hb_body << "{\"cart_id\":\"" << cart_id << "\","
                     << "\"surgical_state\":\"" << state_str << "\","
                     << "\"active_packet_sha256\":\"" << *active_sha << "\"}";
-            if (!http_request(biomed_host, biomed_port, "POST", "/api/v1/carts/heartbeat", hb_body.str(), status, resp) || status != 200) {
+            if (!http_request(biomed_host, biomed_port, "POST", "/api/v1/carts/heartbeat", hb_body.str(), tls_cfg, status, resp) || status != 200) {
                 if (status == 404) *registered = false;
                 return;
             }
@@ -419,7 +596,7 @@ int main(int argc, char* argv[]) {
             }
 
             std::string pkt_raw;
-            if (!http_request(biomed_host, biomed_port, "GET", "/api/v1/carts/packet?cart_id=" + cart_id, "", status, pkt_raw) || status != 200) {
+            if (!http_request(biomed_host, biomed_port, "GET", "/api/v1/carts/packet?cart_id=" + cart_id, "", tls_cfg, status, pkt_raw) || status != 200) {
                 return;
             }
             if (verify_and_apply_packet(pkt_raw, false)) {

@@ -3,7 +3,7 @@ use crate::dicom::{DicomPatientRecord, DicomVolumetricBuilder, DicomWorklistClie
 use crate::fhir::{FhirDispatcher, FhirStageReport};
 use crate::spooler::{JobState, OutboxJob, TransactionalOutbox};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 pub struct StageExportRequest {
     pub patient_id: String,
@@ -68,6 +68,7 @@ impl ClinicalRepository {
             study_uid,
             series_uid,
             sop_instance_uid,
+            modality: "OT".to_string(),
             stage_index: req.stage_index,
             margin_clearance_pct: req.margin_clearance_percent,
             laser_energy_joules: req.laser_energy_joules,
@@ -97,7 +98,7 @@ impl ClinicalRepository {
             job_id: job_id.clone(),
             patient_id: req.patient_id,
             stage_index: req.stage_index,
-            dicom_payload: dicom_bytes,
+            dicom_payload: Arc::new(dicom_bytes),
             fhir_payload: fhir_json,
             state: JobState::Pending,
             retry_count: 0,
@@ -126,5 +127,9 @@ impl ClinicalRepository {
     pub fn set_circuit_state(&self, state: CircuitState) {
         let mut cb = self.circuit_breaker.write().unwrap();
         cb.force_state(Some(state));
+    }
+
+    pub fn get_job_dicom_payload(&self, job_id: &str) -> Option<Vec<u8>> {
+        self.outbox.get_job_dicom_payload(job_id)
     }
 }

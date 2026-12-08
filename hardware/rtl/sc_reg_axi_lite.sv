@@ -1,5 +1,5 @@
-// AXI4-Lite BAR0 Register File (0x0000 - 0x004C)
-// Implements SurgicalCore FPGARegisters + 64-bit Galvo FIFO push port.
+// AXI4-Lite BAR0 Register File (0x0000 - 0x0088)
+// Implements complete SurgicalCore v1.0 FPGARegisters + 64-bit Multi-PHY FIFO push port.
 
 module sc_reg_axi_lite
     import sc_pkg::*;
@@ -40,6 +40,7 @@ module sc_reg_axi_lite
     output logic [31:0] safety_floor_um_o,
     output logic [31:0] pacer_cycles_o,
     output logic [31:0] active_phy_mask_o,
+    output logic        aiming_beam_en_o,
 
     // FIFO Push & Control
     output logic        fifo_flush_o,
@@ -67,6 +68,23 @@ module sc_reg_axi_lite
     logic [31:0] sys_ctrl_reg;
     logic [31:0] watchdog_reg;
     logic [31:0] fifo_lo_reg;
+    logic [31:0] fifo_hi_reg;
+    logic [31:0] fifo_ctrl_reg;
+    logic [31:0] crater_depth_reg;
+    logic [31:0] prev_vaporized_voxels;
+
+    // Pneumatic Manifold ADCs, Dry Purge, Micro-Stage Tile & Aiming Reticle (0x050 - 0x074)
+    logic [31:0] pneumatic_ch0_reg;
+    logic [31:0] pneumatic_ch1_reg;
+    logic [31:0] pneumatic_ch2_reg;
+    logic [31:0] pneumatic_ch3_reg;
+    logic [31:0] dry_purge_mlpm_reg;
+    logic [31:0] stage_tile_x_um_reg;
+    logic [31:0] stage_tile_y_um_reg;
+    logic [31:0] manifold_vent_allow_reg;
+    logic        plume_flush_locked;
+    logic [31:0] aiming_beam_ctrl_reg;
+    logic [31:0] aiming_beam_xy_reg;
 
     // Latch write address + data independently
     logic        aw_seen, w_seen;
@@ -91,6 +109,7 @@ module sc_reg_axi_lite
     assign laser_en_req_o      = sys_ctrl_reg[1];
     assign parity_check_en_o   = sys_ctrl_reg[3] || active_phy_mask_o[31];
     assign underrun_check_en_o = sys_ctrl_reg[4] || active_phy_mask_o[30];
+    assign aiming_beam_en_o    = aiming_beam_ctrl_reg[0] && (aom_rf_state_i == AOM_BLANKED_SAFE);
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -107,20 +126,50 @@ module sc_reg_axi_lite
             motion_limit_um_o <= MAX_MOTION_UM;
             min_sdf_um_o      <= DEFAULT_MIN_SDF_UM;
             safety_floor_um_o <= 32'd0;
-            pacer_cycles_o    <= 32'd0;
-            active_phy_mask_o <= DEFAULT_ACTIVE_PHY_MASK;
-            fifo_lo_reg       <= 32'd0;
-            fifo_push_data_o  <= 64'd0;
-            fifo_push_valid_o <= 1'b0;
-            fifo_flush_o      <= 1'b0;
-            reset_interlock_o <= 1'b0;
-            watchdog_kick_o   <= 1'b0;
+            pacer_cycles_o          <= 32'd0;
+            active_phy_mask_o       <= DEFAULT_ACTIVE_PHY_MASK;
+            fifo_lo_reg             <= 32'd0;
+            fifo_hi_reg             <= 32'd0;
+            fifo_ctrl_reg           <= 32'd0;
+            crater_depth_reg        <= 32'd0;
+            prev_vaporized_voxels   <= 32'd0;
+            pneumatic_ch0_reg       <= 32'd260;
+            pneumatic_ch1_reg       <= 32'd252;
+            pneumatic_ch2_reg       <= 32'd248;
+            pneumatic_ch3_reg       <= 32'd256;
+            dry_purge_mlpm_reg      <= 32'd1400;
+            stage_tile_x_um_reg     <= 32'd0;
+            stage_tile_y_um_reg     <= 32'd0;
+            manifold_vent_allow_reg <= 32'd1;
+            plume_flush_locked      <= 1'b0;
+            aiming_beam_ctrl_reg    <= 32'd0;
+            aiming_beam_xy_reg      <= 32'd0;
+            fifo_push_data_o        <= 64'd0;
+            fifo_push_valid_o       <= 1'b0;
+            fifo_flush_o            <= 1'b0;
+            reset_interlock_o       <= 1'b0;
+            watchdog_kick_o         <= 1'b0;
         end else begin
             // Single-cycle pulse outputs
             fifo_push_valid_o <= 1'b0;
             fifo_flush_o      <= 1'b0;
             reset_interlock_o <= 1'b0;
             watchdog_kick_o   <= 1'b0;
+
+            // Hardware Class 4 AOM interlock: auto-blank Class 2 aiming reticle when AOM is armed/pulsing
+            if (aom_rf_state_i != AOM_BLANKED_SAFE) begin
+                aiming_beam_ctrl_reg <= 32'd0;
+            end
+
+            // Track vaporized voxels -> accumulate crater depth (clamped at 3000 um) & lock plume vent
+            prev_vaporized_voxels <= vaporized_voxels_i;
+            if (vaporized_voxels_i > prev_vaporized_voxels) begin
+                plume_flush_locked      <= 1'b1;
+                manifold_vent_allow_reg <= 32'd0;
+                if (crater_depth_reg < 32'd3000) begin
+                    crater_depth_reg <= crater_depth_reg + (vaporized_voxels_i - prev_vaporized_voxels);
+                end
+            end
 
             // Write channel handshake
             if (s_axi_awvalid && s_axi_awready) begin
@@ -152,6 +201,9 @@ module sc_reg_axi_lite
                     REG_MOTION_DISPLACEMENT_UM: begin
                         motion_disp_sw_o <= eff_wdata;
                     end
+                    REG_CRATER_DEPTH_UM: begin
+                        crater_depth_reg <= eff_wdata;
+                    end
                     REG_MOTION_LIMIT_UM: begin
                         motion_limit_um_o <= eff_wdata;
                     end
@@ -171,13 +223,62 @@ module sc_reg_axi_lite
                         fifo_lo_reg <= eff_wdata;
                     end
                     REG_FIFO_PUSH_HI: begin
+                        fifo_hi_reg       <= eff_wdata;
                         fifo_push_data_o  <= {eff_wdata, fifo_lo_reg};
                         fifo_push_valid_o <= 1'b1;
+                        // Positive-margin gated actuation immediately locks vacuum vent until ULPA flush
+                        if ((eff_wdata[17:16] == 2'b11) && (eff_wdata[15:0] != 16'd0) && interlock_ok_i) begin
+                            plume_flush_locked      <= 1'b1;
+                            manifold_vent_allow_reg <= 32'd0;
+                        end
                     end
                     REG_FIFO_CTRL: begin
+                        fifo_ctrl_reg <= eff_wdata;
                         if (eff_wdata[0]) begin
                             fifo_flush_o <= 1'b1;
                         end
+                    end
+                    REG_PNEUMATIC_CH0_MMHG: begin
+                        pneumatic_ch0_reg <= eff_wdata;
+                    end
+                    REG_PNEUMATIC_CH1_MMHG: begin
+                        pneumatic_ch1_reg <= eff_wdata;
+                    end
+                    REG_PNEUMATIC_CH2_MMHG: begin
+                        pneumatic_ch2_reg <= eff_wdata;
+                    end
+                    REG_PNEUMATIC_CH3_MMHG: begin
+                        pneumatic_ch3_reg <= eff_wdata;
+                    end
+                    REG_DRY_PURGE_MLPM: begin
+                        dry_purge_mlpm_reg <= eff_wdata;
+                    end
+                    REG_STAGE_TILE_X_UM: begin
+                        stage_tile_x_um_reg <= eff_wdata;
+                    end
+                    REG_STAGE_TILE_Y_UM: begin
+                        stage_tile_y_um_reg <= eff_wdata;
+                    end
+                    REG_MANIFOLD_VENT_ALLOW: begin
+                        // Bit 31 (0x8000_0001) unlocks post-ablation ULPA flush when AOM is blanked safe
+                        if (eff_wdata[31] && (aom_rf_state_i == AOM_BLANKED_SAFE)) begin
+                            plume_flush_locked      <= 1'b0;
+                            manifold_vent_allow_reg <= {31'd0, eff_wdata[0]};
+                        end else if (plume_flush_locked && (eff_wdata != 32'd0)) begin
+                            manifold_vent_allow_reg <= 32'd0;
+                        end else begin
+                            manifold_vent_allow_reg <= (eff_wdata != 32'd0) ? 32'd1 : 32'd0;
+                        end
+                    end
+                    REG_AIMING_BEAM_CTRL: begin
+                        if (aom_rf_state_i != AOM_BLANKED_SAFE) begin
+                            aiming_beam_ctrl_reg <= 32'd0;
+                        end else begin
+                            aiming_beam_ctrl_reg <= eff_wdata;
+                        end
+                    end
+                    REG_AIMING_BEAM_XY: begin
+                        aiming_beam_xy_reg <= eff_wdata;
                     end
                     default: ;
                 endcase
@@ -201,11 +302,24 @@ module sc_reg_axi_lite
                     REG_GALVO_QUEUE_TAIL:       s_axi_rdata <= fifo_tail_i;
                     REG_ESTOP_STATE:            s_axi_rdata <= {31'd0, estop_closed_ok_i};
                     REG_MOTION_DISPLACEMENT_UM: s_axi_rdata <= motion_disp_sw_o;
-                    REG_CRATER_DEPTH_UM:        s_axi_rdata <= crater_depth_um_i;
+                    REG_CRATER_DEPTH_UM:        s_axi_rdata <= (crater_depth_um_i != 32'd0) ? crater_depth_um_i : crater_depth_reg;
                     REG_ENERGY_DELIVERED_UJ:    s_axi_rdata <= energy_delivered_uj_i;
                     REG_VAPORIZED_VOXELS:       s_axi_rdata <= vaporized_voxels_i;
                     REG_MOTION_LIMIT_UM:        s_axi_rdata <= motion_limit_um_o;
+                    REG_FIFO_PUSH_LO:           s_axi_rdata <= fifo_lo_reg;
+                    REG_FIFO_PUSH_HI:           s_axi_rdata <= fifo_hi_reg;
                     REG_FIFO_DEPTH:             s_axi_rdata <= fifo_depth_i;
+                    REG_FIFO_CTRL:              s_axi_rdata <= fifo_ctrl_reg;
+                    REG_PNEUMATIC_CH0_MMHG:     s_axi_rdata <= pneumatic_ch0_reg;
+                    REG_PNEUMATIC_CH1_MMHG:     s_axi_rdata <= pneumatic_ch1_reg;
+                    REG_PNEUMATIC_CH2_MMHG:     s_axi_rdata <= pneumatic_ch2_reg;
+                    REG_PNEUMATIC_CH3_MMHG:     s_axi_rdata <= pneumatic_ch3_reg;
+                    REG_DRY_PURGE_MLPM:         s_axi_rdata <= dry_purge_mlpm_reg;
+                    REG_STAGE_TILE_X_UM:        s_axi_rdata <= stage_tile_x_um_reg;
+                    REG_STAGE_TILE_Y_UM:        s_axi_rdata <= stage_tile_y_um_reg;
+                    REG_MANIFOLD_VENT_ALLOW:    s_axi_rdata <= manifold_vent_allow_reg;
+                    REG_AIMING_BEAM_CTRL:       s_axi_rdata <= aiming_beam_ctrl_reg;
+                    REG_AIMING_BEAM_XY:         s_axi_rdata <= aiming_beam_xy_reg;
                     REG_MIN_SDF_UM:             s_axi_rdata <= min_sdf_um_o;
                     REG_SAFETY_FLOOR_UM:        s_axi_rdata <= safety_floor_um_o;
                     REG_PACER_CYCLES:           s_axi_rdata <= pacer_cycles_o;

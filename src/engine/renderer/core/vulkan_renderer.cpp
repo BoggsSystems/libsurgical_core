@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <iostream>
 #include <cstring>
-#include <dlfcn.h>
 
 #if defined(_OPENMP)
 #include <omp.h>
@@ -26,36 +25,28 @@ VulkanRenderer::VulkanRenderer(std::shared_ptr<IAsyncTimelineSynchronizer> synch
 }
 
 void VulkanRenderer::initialize_device() {
-    // Probe for native Vulkan driver / MoltenVK portability layer
-    void* handle = nullptr;
-
-#if defined(__APPLE__)
-    handle = dlopen("libMoltenVK.dylib", RTLD_LAZY | RTLD_LOCAL);
-    if (!handle) {
-        handle = dlopen("/opt/homebrew/lib/libMoltenVK.dylib", RTLD_LAZY | RTLD_LOCAL);
-    }
-    if (handle) {
-        std::strncpy(device_info_.device_name, "Apple Silicon GPU (MoltenVK Portability Driver)", sizeof(device_info_.device_name) - 1);
-        device_info_.backend_mode = Vulkan::ComputeBackendMode::MOLTENVK_PORTABILITY;
-        device_info_.vendor_id = 0x106B; // Apple
-        dlclose(handle);
-        return;
-    }
+    // Honest capability reporting: unless compiled and linked against a real Vulkan 1.3 / MoltenVK
+    // VkInstance + VkDevice dispatch backend (SURGICAL_CORE_NATIVE_VULKAN_LINKED), report the
+    // portable multi-threaded CPU-SIMD tile compute fallback explicitly without fake dlopen probing.
+#if defined(SURGICAL_CORE_NATIVE_VULKAN_LINKED)
+    std::strncpy(
+        device_info_.device_name,
+        "Vulkan 1.3 Native Hardware Compute Device",
+        sizeof(device_info_.device_name) - 1);
+    device_info_.device_name[sizeof(device_info_.device_name) - 1] = '\0';
+    device_info_.backend_mode = Vulkan::ComputeBackendMode::NATIVE_VULKAN_1_3;
+    device_info_.is_native_vulkan_linked = true;
+    device_info_.vendor_id = 0x10DE;
 #else
-    handle = dlopen("libvulkan.so.1", RTLD_LAZY | RTLD_LOCAL);
-    if (handle) {
-        std::strncpy(device_info_.device_name, "Vulkan 1.3 Hardware Discrete GPU", sizeof(device_info_.device_name) - 1);
-        device_info_.backend_mode = Vulkan::ComputeBackendMode::NATIVE_VULKAN_1_3;
-        device_info_.vendor_id = 0x10DE; // NVIDIA / AMD
-        dlclose(handle);
-        return;
-    }
-#endif
-
-    // Fallback: Headless high-performance multi-threaded SIMD emulation
-    std::strncpy(device_info_.device_name, "Vulkan 1.3 SIMD Compute Offscreen Device", sizeof(device_info_.device_name) - 1);
+    std::strncpy(
+        device_info_.device_name,
+        "Portable CPU-SIMD Tile Compute Fallback (is_native_vulkan_linked=false)",
+        sizeof(device_info_.device_name) - 1);
+    device_info_.device_name[sizeof(device_info_.device_name) - 1] = '\0';
     device_info_.backend_mode = Vulkan::ComputeBackendMode::HEADLESS_SIMD_FALLBACK;
+    device_info_.is_native_vulkan_linked = false;
     device_info_.vendor_id = 0x1000;
+#endif
 }
 
 void VulkanRenderer::set_camera(const Camera3D& camera) {

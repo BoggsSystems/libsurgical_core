@@ -12,7 +12,8 @@ public:
     );
 
     static std::unique_ptr<ISegmentationEngine> create_onnx_engine(
-        const std::string& model_path = "models/swinunetr_margin_v1.onnx"
+        const std::string& model_path = "models/micro_unet3d_64.onnx",
+        bool allow_heuristic_fallback = false
     );
 };
 

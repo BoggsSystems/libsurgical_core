@@ -25,6 +25,7 @@ target_include_directories(surgical_benchmark PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/oct_reconstruction/core
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/renderer/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/registration/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../engine/registration/core
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/ablation/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../engine/ablation/core
     ${CMAKE_CURRENT_SOURCE_DIR}/../ai/include

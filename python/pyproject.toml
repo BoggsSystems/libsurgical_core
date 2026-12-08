@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "surgical-core"
+version = "1.0.0"
+description = "SurgicalCore OS v1.0 Zero-Dependency Python 3 OEM Partner SDK (ctypes C99 ABI wrapper)"
+readme = "../README.md"
+requires-python = ">=3.9"
+license = { text = "Proprietary - Boggs Systems Confidential" }
+authors = [
+    { name = "Boggs Systems Medical Robotics & Real-Time Systems" }
+]
+keywords = ["medical-robotics", "surgical-ai", "iec-62304", "fda-524b", "iso-14971", "oem-sdk"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Healthcare Industry",
+    "Programming Language :: C",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Topic :: Scientific/Engineering :: Medical Science Apps.",
+]
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["surgical_core*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

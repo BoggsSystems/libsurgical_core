@@ -48,6 +48,9 @@ module tb_sc_fpga;
     logic        laser_gate;
     logic [15:0] laser_power_dac;
     logic        shutter_24v_en;
+    logic        shutter_closed_sensor;
+
+    assign shutter_closed_sensor = !shutter_24v_en;
 
     always #5 clk = ~clk; // 100 MHz
 
@@ -77,9 +80,10 @@ module tb_sc_fpga;
         .s_axi_rready      (s_axi_rready),
         .estop_closed_ok_i (estop_closed_ok),
         .brake_locked_ok_i (brake_locked_ok),
-        .fiber_ok_i        (fiber_ok),
-        .foot_pedal_i      (foot_pedal),
-        .xy2_sendclk_o     (xy2_sendclk),
+        .fiber_ok_i              (fiber_ok),
+        .foot_pedal_i            (foot_pedal),
+        .shutter_closed_sensor_i (shutter_closed_sensor),
+        .xy2_sendclk_o           (xy2_sendclk),
         .xy2_sync_o        (xy2_sync),
         .xy2_chx_o         (xy2_chx),
         .xy2_chy_o         (xy2_chy),

@@ -20,6 +20,11 @@ public:
 
     // ISegmentationEngine Implementation
     bool configure(const ModelConfig& config) override;
+
+    /// Zero-TOCTOU initialization directly from in-memory cryptographically verified ONNX bytes.
+    bool initialize_from_verified_buffer(const uint8_t* data, size_t size);
+    bool initialize_from_verified_buffer(std::shared_ptr<const std::vector<uint8_t>> verified_bytes);
+
     bool segment_volume(const Reconstruction::SVOVolume& volume, VoxelProbabilityMap& out_map) override;
     bool extract_margin_mesh(const VoxelProbabilityMap& map, MarginMesh& out_mesh) override;
     bool calculate_depth_profile(const VoxelProbabilityMap& map, DepthProfile& out_profile) override;

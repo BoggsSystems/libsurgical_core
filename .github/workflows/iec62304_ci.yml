@@ -1,0 +1,189 @@
+name: IEC 62304 Class-C & FDA 524B Verification Pipeline
+
+on:
+  push:
+    branches: [main, "release/**"]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-ctest:
+    name: Build, 27+ CTest Suites & Production Backdoor Audit (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-14]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            cmake \
+            ninja-build \
+            pkg-config \
+            iverilog \
+            libssl-dev \
+            libfftw3-dev \
+            qt6-base-dev \
+            qt6-declarative-dev \
+            qml6-module-qtquick \
+            qml6-module-qtquick-controls \
+            python3
+
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install ninja icarus-verilog openssl@3 onnxruntime qt@6
+
+      - name: Setup Rust toolchain (clinical_core)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Configure CMake (Test & Verification Build)
+        run: |
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON
+
+      - name: Build SurgicalCore & All Test Suites
+        run: cmake --build build --parallel
+
+      - name: Execute All 27+ CTest Suites
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Verify Production Release Strips All Test-Tampering Backdoors
+        run: |
+          cmake -S . -B build-prod -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=OFF \
+            -DSURGICAL_CORE_PRODUCTION_RELEASE=ON
+          cmake --build build-prod --parallel
+          if nm build-prod/src/safety/libsurgical_safety.a | grep -q "tamper_ledger_entry_for_audit_test"; then
+            echo "FATAL: Test backdoor symbol leaked into production libsurgical_safety.a"
+            exit 1
+          fi
+          if nm build-prod/src/admin_portal/libsurgical_admin_portal.a | grep -q "tamper_with_entry_for_testing"; then
+            echo "FATAL: Test backdoor symbol leaked into production libsurgical_admin_portal.a"
+            exit 1
+          fi
+
+  rtl-simulation:
+    name: SystemVerilog FPGA Safety Interlock RTL Simulation (iverilog)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Icarus Verilog
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y iverilog
+
+      - name: Compile & Run Legacy + Multi-Modal SAF-01 RTL Testbenches
+        run: |
+          mkdir -p build-rtl
+          RTL_MODULES="hardware/rtl/sc_pkg.sv \
+            hardware/rtl/sc_galvo_fifo.sv \
+            hardware/rtl/sc_pacer_20khz.sv \
+            hardware/rtl/sc_xy2_100_phy.sv \
+            hardware/rtl/sc_hifu_spi_phy.sv \
+            hardware/rtl/sc_robot_canfd_phy.sv \
+            hardware/rtl/sc_ire_hv_phy.sv \
+            hardware/rtl/sc_actuator_demux.sv \
+            hardware/rtl/sc_safety_saf01.sv \
+            hardware/rtl/sc_reg_axi_lite.sv \
+            hardware/rtl/sc_fpga_top.sv"
+          iverilog -g2012 -o build-rtl/tb_sc_fpga.vvp $RTL_MODULES hardware/rtl/tb_sc_fpga.sv
+          vvp build-rtl/tb_sc_fpga.vvp
+          iverilog -g2012 -o build-rtl/tb_sc_multimodal_fpga.vvp $RTL_MODULES hardware/rtl/tb_sc_multimodal_fpga.sv
+          vvp build-rtl/tb_sc_multimodal_fpga.vvp
+
+  sanitizers-asan-ubsan:
+    name: Memory & Undefined Behavior Sanitizers (ASan + UBSan)
+    runs-on: ubuntu-24.04
+    env:
+      ASAN_OPTIONS: "detect_leaks=0:halt_on_error=1:abort_on_error=1"
+      UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            clang \
+            cmake \
+            ninja-build \
+            pkg-config \
+            iverilog \
+            libssl-dev \
+            libfftw3-dev \
+            python3
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Configure & Build with ASan + UBSan
+        run: |
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DBUILD_TESTING=ON \
+            -DSURGICAL_CORE_ENABLE_SANITIZERS=ON
+          cmake --build build-asan --parallel
+
+      - name: Run CTest under ASan + UBSan
+        run: ctest --test-dir build-asan --output-on-failure
+
+  fda-524b-sbom:
+    name: FDA Section 524B CycloneDX 1.5 SBOM Gate
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build & Python dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build libssl-dev libfftw3-dev python3
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Configure CMake Cache for Dependency Introspection
+        run: cmake -S . -B build -G Ninja -DBUILD_TESTING=OFF
+
+      - name: Generate & Validate CycloneDX v1.5 JSON SBOM
+        run: |
+          python3 scripts/generate_sbom_524b.py \
+            --root . \
+            --build-dir build \
+            --output docs/regulatory/surgical_core_sbom_cyclonedx.json
+          python3 -c '
+          import json, sys
+          with open("docs/regulatory/surgical_core_sbom_cyclonedx.json", "r", encoding="utf-8") as f:
+              bom = json.load(f)
+          assert bom["bomFormat"] == "CycloneDX", bom.get("bomFormat")
+          assert bom["specVersion"] == "1.5", bom.get("specVersion")
+          assert len(bom.get("components", [])) >= 10, "Expected internal + system + RTL components"
+          spec = bom["specVersion"]
+          count = len(bom["components"])
+          print(f"Validated CycloneDX {spec} SBOM with {count} components.")
+          '
+
+      - name: Upload FDA 524B CycloneDX SBOM Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: surgical-core-fda-524b-sbom-cyclonedx
+          path: docs/regulatory/surgical_core_sbom_cyclonedx.json

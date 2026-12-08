@@ -316,11 +316,13 @@ void test_blackbox_524b_recorder() {
     assert(BlackBox524BRecorder::verify_ecdsa_p256_hex(
         cert_sha, cert_sig, recorder.device_public_key_pem()));
 
+#ifdef SURGICAL_CORE_TEST_HOOKS
     // Simulate post-hoc forensic tampering of frozen frame -> ledger verification MUST fail
     assert(recorder.tamper_ledger_entry_for_audit_test(0, 9999));
     assert(!recorder.verify_ledger_integrity());
     const std::string tampered_cert = recorder.synthesize_vv_certificate_json();
     assert(tampered_cert.find("\"ledger_integrity_verified\":false") != std::string::npos);
+#endif
     std::cout << "         -> PASS\n";
 }
 

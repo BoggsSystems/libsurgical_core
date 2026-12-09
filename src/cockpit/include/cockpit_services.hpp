@@ -106,6 +106,32 @@ public:
     virtual bool advance_to_next_stage() = 0;
     virtual bool conclude_procedure() = 0;
     [[nodiscard]] virtual bool is_procedure_concluded() const noexcept = 0;
+
+    // WorkstationProfilePacket v2.0 live hot-reload support (modality, UI badges, 3D d_SDF shells)
+    virtual void apply_workstation_profile_reload(const WorkstationProfileReloadState& /*state*/) {}
+    [[nodiscard]] virtual WorkstationProfileReloadState get_active_profile_state() const { return {}; }
+    [[nodiscard]] virtual uint64_t get_profile_reload_count() const noexcept { return 0; }
+    [[nodiscard]] virtual std::string get_safety_floor_badge() const { return {}; }
+    [[nodiscard]] virtual std::vector<std::string> get_preflight_checks() const { return {}; }
+};
+
+// Abstract interface for embedded :8443 TLS 1.3 mTLS Cockpit Profile Server
+class IMtlsProfileServer {
+public:
+    using ProfileReloadCallback = std::function<void(const WorkstationProfileReloadState&)>;
+    virtual ~IMtlsProfileServer() = default;
+
+    virtual bool start(
+        const std::string& pki_dir,
+        uint16_t port,
+        std::string& out_error,
+        const std::string& bind_address = "127.0.0.1") = 0;
+    virtual void stop() noexcept = 0;
+
+    [[nodiscard]] virtual bool is_running() const noexcept = 0;
+    [[nodiscard]] virtual uint16_t bound_port() const noexcept = 0;
+    [[nodiscard]] virtual uint64_t reload_count() const noexcept = 0;
+    virtual void set_reload_callback(ProfileReloadCallback cb) = 0;
 };
 
 // 5. Patient Worklist Service

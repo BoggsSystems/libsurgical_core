@@ -60,6 +60,8 @@ target_include_directories(surgical_cockpit PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/../hal/include
     ${CMAKE_CURRENT_SOURCE_DIR}/../hal/virtual
     ${CMAKE_CURRENT_SOURCE_DIR}/../clinical_core/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../appliance_daemon/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../benchmark/include
 )
 
 target_link_libraries(surgical_cockpit PUBLIC

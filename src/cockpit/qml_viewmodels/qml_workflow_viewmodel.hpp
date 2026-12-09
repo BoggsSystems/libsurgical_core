@@ -35,6 +35,9 @@ class QmlWorkflowViewModel : public QObject {
     Q_PROPERTY(QString indicationId READ indicationId NOTIFY indicationChanged)
     Q_PROPERTY(QString indicationTitle READ indicationTitle NOTIFY indicationChanged)
     Q_PROPERTY(QString indicationBadge READ indicationBadge NOTIFY indicationChanged)
+    Q_PROPERTY(QString specialty READ specialty NOTIFY indicationChanged)
+    Q_PROPERTY(QString safetyFloorBadge READ safetyFloorBadge NOTIFY indicationChanged)
+    Q_PROPERTY(QVariantList preflightChecks READ preflightChecks NOTIFY indicationChanged)
     Q_PROPERTY(QString provisioningStatus READ provisioningStatus NOTIFY indicationChanged)
     Q_PROPERTY(bool isProvisioned READ isProvisioned NOTIFY indicationChanged)
     Q_PROPERTY(bool requireProvisioning READ requireProvisioning NOTIFY indicationChanged)
@@ -97,6 +100,9 @@ public:
     [[nodiscard]] QString indicationId() const;
     [[nodiscard]] QString indicationTitle() const;
     [[nodiscard]] QString indicationBadge() const;
+    [[nodiscard]] QString specialty() const;
+    [[nodiscard]] QString safetyFloorBadge() const;
+    [[nodiscard]] QVariantList preflightChecks() const;
     [[nodiscard]] QString provisioningStatus() const;
     [[nodiscard]] bool isProvisioned() const;
     [[nodiscard]] bool requireProvisioning() const;
@@ -218,6 +224,9 @@ private:
     QString indication_id_{"sc_os_multimodal"};
     QString indication_title_{"SurgicalCore OS™ Multi-Modal Workstation"};
     QString indication_badge_{"SC-OS"};
+    QString specialty_{"Multi-Modal Image-Guided Oncology"};
+    QString safety_floor_badge_{"SAF-01 FLOOR 150 µm"};
+    QVariantList preflight_checks_;
     QString provisioning_status_{"RUO Multi-Modal Runtime • 8-Slot Sensor Mux + <2 µs FPGA SAF-01"};
     bool is_provisioned_{false};
     bool require_provisioning_{false};

@@ -252,6 +252,15 @@ void test_honest_vulkan_capability_and_fast_dicom_part10_roundtrip(std::string& 
     // 1. Honest VulkanRenderer capability reporting
     SurgicalCore::Renderer::VulkanRenderer vk_renderer;
     const auto dev_info = vk_renderer.get_device_info();
+#if defined(SURGICAL_CORE_NATIVE_VULKAN_LINKED)
+    P2_ASSERT(vk_renderer.is_native_vulkan_linked());
+    P2_ASSERT(dev_info.is_native_vulkan_linked);
+    P2_ASSERT(dev_info.is_hardware_gpu);
+    P2_ASSERT(dev_info.backend_mode ==
+                  SurgicalCore::Renderer::Vulkan::ComputeBackendMode::MOLTENVK_PORTABILITY ||
+              dev_info.backend_mode ==
+                  SurgicalCore::Renderer::Vulkan::ComputeBackendMode::NATIVE_VULKAN_1_3);
+#else
     P2_ASSERT(!vk_renderer.is_native_vulkan_linked());
     P2_ASSERT(!dev_info.is_native_vulkan_linked);
 #if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
@@ -261,6 +270,7 @@ void test_honest_vulkan_capability_and_fast_dicom_part10_roundtrip(std::string& 
 #else
     P2_ASSERT(dev_info.backend_mode ==
               SurgicalCore::Renderer::Vulkan::ComputeBackendMode::HEADLESS_SIMD_FALLBACK);
+#endif
 #endif
 
     // 2. Fast <100 ms (target <20 ms) 16.7 MB outbox staging

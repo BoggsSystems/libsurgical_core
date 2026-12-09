@@ -244,9 +244,12 @@ int main(int argc, char* argv[]) {
         safety_vm.notifySafetyStateChanged();
     });
 
-    // 4. Set up QQmlApplicationEngine & Live 3D MPR Texture Provider (CPURenderer-backed)
+    // 4. Set up QQmlApplicationEngine & Live 3D MPR Texture Provider (Vulkan/Metal GPU-backed)
     QQmlApplicationEngine engine;
     auto* mpr_provider = new MprSliceImageProvider("oct_laser_microablation");
+    if (auto* wf = dynamic_cast<SurgicalWorkflowService*>(cockpit.workflow_service.get())) {
+        wf->attach_renderer(mpr_provider->vulkan_renderer());
+    }
     engine.addImageProvider(QStringLiteral("mpr"), mpr_provider);
 
     fpga_bus->write_reg32(FPGARegisters::REG_SAFETY_FLOOR_UM, 150U);
@@ -400,9 +403,11 @@ int main(int argc, char* argv[]) {
     }
 
     // Embedded :8443 OpenSSL TLS 1.3 Mutual-TLS Listener & Shared PKI Bootstrap
+    // Remains active by default even when --biomed-url is present, unless --disable-mtls-server is passed.
     auto live_mtls_bridge = std::make_unique<CockpitLiveMtlsBridge>(
         workflow_vm, safety_vm, mpr_provider, sm, fpga_bus, watchdog);
-    if (enable_embedded_mtls_server && !enable_biomed_sync) {
+    live_mtls_bridge->set_workflow_service(cockpit.workflow_service);
+    if (enable_embedded_mtls_server) {
         std::string mtls_err;
         if (live_mtls_bridge->start(embedded_pki_dir, embedded_mtls_port, mtls_err)) {
             tls_cfg.ca_cert_pem = live_mtls_bridge->pki_bundle().root_ca_cert_pem;

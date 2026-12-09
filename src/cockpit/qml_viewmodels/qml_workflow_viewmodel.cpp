@@ -223,6 +223,18 @@ QString QmlWorkflowViewModel::indicationBadge() const {
     return indication_badge_;
 }
 
+QString QmlWorkflowViewModel::specialty() const {
+    return specialty_;
+}
+
+QString QmlWorkflowViewModel::safetyFloorBadge() const {
+    return safety_floor_badge_;
+}
+
+QVariantList QmlWorkflowViewModel::preflightChecks() const {
+    return preflight_checks_;
+}
+
 QString QmlWorkflowViewModel::provisioningStatus() const {
     return provisioning_status_;
 }
@@ -565,6 +577,7 @@ bool QmlWorkflowViewModel::applyProvisionedProfileJson(const QString& json) {
     // Preset defaults per multi-modal v1.0 profile
     QString preset_title = QStringLiteral("SurgicalCore OS™ Multi-Modal Workstation");
     QString preset_badge = QStringLiteral("SC-OS");
+    QString preset_specialty = QStringLiteral("Multi-Modal Image-Guided Oncology");
     QString preset_sku = QStringLiteral("SC-MUX-UNIVERSAL-V1");
     QString preset_body = QStringLiteral("MULTIMODAL");
     QString preset_snomed = QStringLiteral("387713003");
@@ -582,6 +595,7 @@ bool QmlWorkflowViewModel::applyProvisionedProfileJson(const QString& json) {
 
     if (prof_id == QStringLiteral("oct_laser_microablation")) {
         preset_badge = QStringLiteral("OCT-FS");
+        preset_specialty = QStringLiteral("Cutaneous & Microsurgical Oncology");
         preset_title = QStringLiteral("Swept-Source OCT + 1030 nm Femtosecond Laser Micro-Ablation");
         preset_sku = QStringLiteral("SC-OCT-XY2-1310");
         preset_body = QStringLiteral("HEADNECK");
@@ -598,6 +612,7 @@ bool QmlWorkflowViewModel::applyProvisionedProfileJson(const QString& json) {
         };
     } else if (prof_id == QStringLiteral("ultrasound_hifu_ablation")) {
         preset_badge = QStringLiteral("US-HIFU");
+        preset_specialty = QStringLiteral("Focused Ultrasound Solid-Tumor Ablation");
         preset_title = QStringLiteral("3D Phased-Array Ultrasound + Focal HIFU Thermal Ablation");
         preset_sku = QStringLiteral("SC-US3D-HIFU-64");
         preset_body = QStringLiteral("ABDOMEN");
@@ -614,6 +629,7 @@ bool QmlWorkflowViewModel::applyProvisionedProfileJson(const QString& json) {
         };
     } else if (prof_id == QStringLiteral("fluorescence_robot_resection")) {
         preset_badge = QStringLiteral("5ALA-RBT");
+        preset_specialty = QStringLiteral("Fluorescence-Guided Robotic Oncology");
         preset_title = QStringLiteral("Stereo RGB-D + 5-ALA Fluorescence Robotic Micro-Resection");
         preset_sku = QStringLiteral("SC-5ALA-CANFD-R1");
         preset_body = QStringLiteral("BRAIN");
@@ -630,6 +646,7 @@ bool QmlWorkflowViewModel::applyProvisionedProfileJson(const QString& json) {
         };
     } else if (prof_id == QStringLiteral("ivus_ecg_pulsed_field")) {
         preset_badge = QStringLiteral("IVUS-PFA");
+        preset_specialty = QStringLiteral("Non-Thermal IRE & Pulsed-Field Oncology");
         preset_title = QStringLiteral("Intraluminal IVUS + ECG-Synchronized IRE Pulsed-Field Ablation");
         preset_sku = QStringLiteral("SC-IVUS-IRE-CATH");
         preset_body = QStringLiteral("HEART");
@@ -651,11 +668,23 @@ bool QmlWorkflowViewModel::applyProvisionedProfileJson(const QString& json) {
     const QJsonObject ai_container_obj = payload.value(QStringLiteral("ai_container")).toObject();
     const QJsonObject hw_obj = payload.value(QStringLiteral("hardware_interlocks")).toObject();
     const QJsonObject clin_obj = payload.value(QStringLiteral("clinical_coding")).toObject();
+    const QJsonObject ui_obj = payload.value(QStringLiteral("cockpit_ui")).toObject();
 
     const QString title = payload.contains(QStringLiteral("display_name"))
         ? payload.value(QStringLiteral("display_name")).toString(preset_title)
         : payload.value(QStringLiteral("title")).toString(preset_title);
     const QString badge = payload.value(QStringLiteral("badge")).toString(preset_badge);
+    const QString parsed_specialty = payload.value(QStringLiteral("specialty")).toString(preset_specialty);
+
+    QVariantList parsed_preflight;
+    if (ui_obj.contains(QStringLiteral("preflight_checks")) &&
+        ui_obj.value(QStringLiteral("preflight_checks")).isArray()) {
+        const QJsonArray arr = ui_obj.value(QStringLiteral("preflight_checks")).toArray();
+        for (const auto& item : arr) {
+            const QString s = item.toString();
+            if (!s.isEmpty()) parsed_preflight.append(s);
+        }
+    }
 
     if (payload.contains(QStringLiteral("sensor_modality"))) {
         preset_sensor = payload.value(QStringLiteral("sensor_modality")).toString(preset_sensor);
@@ -728,12 +757,46 @@ bool QmlWorkflowViewModel::applyProvisionedProfileJson(const QString& json) {
     sensor_modality_label_ = preset_sensor;
     actuator_phy_label_ = preset_actuator;
     commissioning_step_labels_ = preset_steps;
+    specialty_ = parsed_specialty;
+    preflight_checks_ = parsed_preflight.isEmpty() ? preset_steps : parsed_preflight;
+    safety_floor_badge_ = QStringLiteral("SAF-01 FLOOR %1 µm").arg(static_cast<int>(floor_um));
 
     setPacketMetadata(sha, sku, pulse_nj, floor_um, body_part, snomed);
     const QString status = QStringLiteral("ACTIVE PROFILE: %1 • d_SDF FLOOR %2 µm • WATCHDOG %3 µm")
         .arg(prof_id.toUpper())
         .arg(static_cast<int>(floor_um))
         .arg(static_cast<int>(watchdog_um));
+
+    if (workflow_service_) {
+        WorkstationProfileReloadState reload_st{};
+        reload_st.profile_deployed = true;
+        reload_st.armed = mtls_remote_armed_;
+        reload_st.profile_id = prof_id.toStdString();
+        reload_st.indication_id = payload.value(QStringLiteral("indication_id")).toString(prof_id).toStdString();
+        reload_st.display_name = title.toStdString();
+        reload_st.badge = badge.toStdString();
+        reload_st.specialty = specialty_.toStdString();
+        reload_st.schema_version = payload.value(QStringLiteral("schema_version")).toString(QStringLiteral("2.0.0")).toStdString();
+        reload_st.modality_label = preset_sensor.toStdString();
+        reload_st.safety_floor_um = static_cast<uint32_t>(std::max(1.0f, floor_um));
+        reload_st.max_motion_um = static_cast<uint32_t>(std::max(1.0f, watchdog_um));
+        reload_st.safety_floor_badge = safety_floor_badge_.toStdString();
+        reload_st.onnx_sha256 = onnx_model_sha256_.toStdString();
+        reload_st.raw_profile_json = json.toStdString();
+        for (const auto& v : preflight_checks_) {
+            reload_st.preflight_checks.push_back(v.toString().toStdString());
+        }
+        if (prof_id.contains(QStringLiteral("ultrasound")) || prof_id.contains(QStringLiteral("hifu"))) {
+            reload_st.modality_palette = 1U;
+        } else if (prof_id.contains(QStringLiteral("fluorescence")) || prof_id.contains(QStringLiteral("5ala")) || prof_id.contains(QStringLiteral("robot"))) {
+            reload_st.modality_palette = 2U;
+        } else if (prof_id.contains(QStringLiteral("ivus")) || prof_id.contains(QStringLiteral("pulsed_field")) || prof_id.contains(QStringLiteral("ire"))) {
+            reload_st.modality_palette = 3U;
+        } else {
+            reload_st.modality_palette = 0U;
+        }
+        workflow_service_->apply_workstation_profile_reload(reload_st);
+    }
 
     if (state_machine_) {
         state_machine_->set_provisioned(true);

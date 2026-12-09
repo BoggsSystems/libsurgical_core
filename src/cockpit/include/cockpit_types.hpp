@@ -130,5 +130,29 @@ struct AIMarginHUDState {
     std::string last_alert_summary{"ALL MARGINS CLEARED (> 20 µm)"};
 };
 
+// Dynamic hot-reload state decoded from signed WorkstationProfilePacket v2.0 over :8443 mTLS
+struct WorkstationProfileReloadState {
+    bool        profile_deployed{false};
+    bool        armed{false};
+    bool        saf01_latched{false};
+    std::string profile_id;
+    std::string indication_id;
+    std::string display_name;
+    std::string badge;
+    std::string specialty;
+    std::string schema_version{"2.0.0"};
+    std::string modality_label;
+    uint32_t    modality_palette{0};
+    uint32_t    safety_floor_um{150};
+    float       min_sdf_um{1000.0f};
+    float       warning_band_um{300.0f};
+    uint32_t    max_motion_um{80};
+    std::vector<std::string> preflight_checks;
+    std::string safety_floor_badge;
+    std::string onnx_sha256;
+    std::string client_cn;
+    std::string raw_profile_json;
+};
+
 } // namespace SurgicalCore::Cockpit
 

@@ -152,4 +152,92 @@ bool SurgicalWorkflowService::is_procedure_concluded() const noexcept {
     return procedure_concluded_;
 }
 
+void SurgicalWorkflowService::attach_renderer(
+    std::shared_ptr<SurgicalCore::Renderer::VulkanRenderer> renderer) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    renderer_ = std::move(renderer);
+}
+
+void SurgicalWorkflowService::attach_viewport_service(
+    std::shared_ptr<IViewportSyncService> viewport_service) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    viewport_service_ = std::move(viewport_service);
+}
+
+void SurgicalWorkflowService::attach_mtls_server(std::shared_ptr<IMtlsProfileServer> mtls_server) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        mtls_server_ = mtls_server;
+    }
+    if (mtls_server) {
+        mtls_server->set_reload_callback([this](const WorkstationProfileReloadState& state) {
+            this->apply_workstation_profile_reload(state);
+        });
+    }
+}
+
+void SurgicalWorkflowService::apply_workstation_profile_reload(
+    const WorkstationProfileReloadState& state) {
+    std::shared_ptr<SurgicalCore::Renderer::VulkanRenderer> renderer_copy;
+    std::shared_ptr<IViewportSyncService> viewport_copy;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        active_profile_ = state;
+        if (active_profile_.safety_floor_badge.empty()) {
+            active_profile_.safety_floor_badge =
+                "SAF-01 FLOOR " + std::to_string(active_profile_.safety_floor_um) + " um";
+        }
+        renderer_copy = renderer_;
+        viewport_copy = viewport_service_;
+    }
+
+    if (viewport_copy) {
+        ColorPalette pal = ColorPalette::DIGITAL_HE;
+        switch (state.modality_palette) {
+            case 1U: pal = ColorPalette::GRAYSCALE_REFLECTANCE; break;
+            case 2U: pal = ColorPalette::INVERTED_POLARIZED; break;
+            case 3U: pal = ColorPalette::GIEMSA; break;
+            default: pal = ColorPalette::DIGITAL_HE; break;
+        }
+        viewport_copy->set_color_palette(pal);
+    }
+
+    if (renderer_copy) {
+        renderer_copy->set_modality_palette(state.modality_palette);
+        if (state.warning_band_um > 0.0f) {
+            renderer_copy->set_sdf_warn_band_um(state.warning_band_um);
+        }
+        const uint32_t eff_floor = std::max(1U, state.safety_floor_um);
+        const float eff_min_sdf = state.saf01_latched
+            ? std::min(state.min_sdf_um, static_cast<float>(eff_floor) * 0.5f)
+            : (state.min_sdf_um > 0.0f ? state.min_sdf_um : static_cast<float>(eff_floor) * 2.0f);
+        renderer_copy->set_sdf_shell_params(
+            static_cast<float>(eff_floor),
+            eff_min_sdf,
+            state.armed,
+            0.0f);
+    }
+
+    profile_reload_count_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+WorkstationProfileReloadState SurgicalWorkflowService::get_active_profile_state() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return active_profile_;
+}
+
+uint64_t SurgicalWorkflowService::get_profile_reload_count() const noexcept {
+    return profile_reload_count_.load(std::memory_order_acquire);
+}
+
+std::string SurgicalWorkflowService::get_safety_floor_badge() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return active_profile_.safety_floor_badge;
+}
+
+std::vector<std::string> SurgicalWorkflowService::get_preflight_checks() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return active_profile_.preflight_checks;
+}
+
 } // namespace SurgicalCore::Cockpit

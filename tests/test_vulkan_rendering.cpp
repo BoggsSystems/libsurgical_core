@@ -34,7 +34,11 @@ void test_vulkan_device_initialization_and_push_constants() {
                   dev_info.backend_mode == Vulkan::ComputeBackendMode::MOLTENVK_PORTABILITY ? "MoltenVK Portability" :
                   dev_info.backend_mode == Vulkan::ComputeBackendMode::NATIVE_VULKAN_1_3 ? "Native Vulkan 1.3" : "Headless SIMD Fallback")
               << "\n";
-#if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
+#if defined(SURGICAL_CORE_NATIVE_VULKAN_LINKED)
+    assert(dev_info.is_native_vulkan_linked);
+    assert(dev_info.is_hardware_gpu);
+    assert(renderer.is_vulkan_compute_ready());
+#elif defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
     assert(dev_info.is_hardware_gpu);
 #endif
     assert(dev_info.timeline_semaphore_supported);

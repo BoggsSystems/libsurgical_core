@@ -173,6 +173,23 @@ public:
     void set_max_registration_error_um(float max_error_um) noexcept;
     void inject_registration_residual_um(float residual_um) noexcept;
 
+    /// Overrides the active profile's SAF-01 d_SDF safety floor threshold in micrometers.
+    void set_safety_floor_um(uint32_t safety_floor_um) noexcept {
+        if (safety_floor_um > 0U) {
+            profile_.fpga_bar0_safety.min_sdf_floor_um = safety_floor_um;
+        }
+    }
+
+    /// Supplies Root-CA-certified technician manifest credentials verified by ApplianceMtlsDaemon.
+    void set_verified_signer_credentials(
+        std::string technician_cert_pem,
+        std::string technician_pubkey_pem,
+        std::string technician_ecdsa_sig_hex) {
+        verified_tech_cert_pem_   = std::move(technician_cert_pem);
+        verified_tech_pubkey_pem_ = std::move(technician_pubkey_pem);
+        verified_tech_sig_hex_    = std::move(technician_ecdsa_sig_hex);
+    }
+
     /// Executes a single deterministic closed-loop tick (Sensor Ring -> 3D ONNX -> SE(3) Registration -> Trajectory/PHY -> 524B).
     bool step_closed_loop_tick(
         double* out_loop_ms = nullptr,
@@ -194,6 +211,9 @@ private:
     ArmingValidationReport   arming_report_{};
     bool                     profile_loaded_{false};
     bool                     is_armed_{false};
+    std::string              verified_tech_cert_pem_;
+    std::string              verified_tech_pubkey_pem_;
+    std::string              verified_tech_sig_hex_;
 
     struct Impl;
     std::unique_ptr<Impl> impl_;

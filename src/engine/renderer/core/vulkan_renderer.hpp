@@ -7,6 +7,10 @@
 #include "marching_cubes.hpp"
 #include "segmentation_types.hpp"
 
+#if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
+#include "metal/metal_gpu_raymarcher.hpp"
+#endif
+
 #include <memory>
 #include <vector>
 #include <chrono>
@@ -43,8 +47,25 @@ public:
     // Vulkan Device & Compute Dispatch Information
     [[nodiscard]] Vulkan::VulkanDeviceInfo get_device_info() const noexcept;
     [[nodiscard]] bool is_native_vulkan_linked() const noexcept { return device_info_.is_native_vulkan_linked; }
+    [[nodiscard]] bool is_hardware_gpu() const noexcept { return device_info_.is_hardware_gpu; }
     [[nodiscard]] Vulkan::VulkanWorkgroupDispatch calculate_dispatch_dimensions() const noexcept;
     void set_backend_mode(Vulkan::ComputeBackendMode mode) noexcept;
+
+    // Hardware GPU Translucent Glowing 3D d_SDF Safety-Margin Shells & Modality Palette
+    bool bind_sdf_volume(
+        const float* sdf_um_xyz,
+        uint32_t width,
+        uint32_t height,
+        uint32_t depth,
+        uint64_t generation_id = 1);
+    void clear_sdf_volume() noexcept;
+    void set_sdf_shell_params(
+        float safety_floor_um,
+        float min_sdf_um,
+        bool armed = false,
+        float time_phase = 0.0f) noexcept;
+    void set_modality_palette(uint32_t palette_index) noexcept;
+    void clear_modality_palette() noexcept;
 
     // Marching Cubes Live Iso-Surface Generation & Binding
     bool extract_and_bind_marching_cubes_surface(float iso_threshold = 25.0f, float tumor_threshold = 50.0f);
@@ -65,6 +86,17 @@ private:
     std::shared_ptr<IAsyncTimelineSynchronizer> synchronizer_;
     std::unique_ptr<SurgicalCore::AI::MarchingCubesExtractor> marching_cubes_extractor_;
     SVORaymarcher raymarcher_;
+#if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
+    std::unique_ptr<Metal::MetalGpuRaymarcher> metal_raymarcher_;
+#endif
+    bool     has_sdf_volume_{false};
+    float    safety_floor_um_{500.0f};
+    float    min_sdf_um_{1000.0f};
+    bool     armed_state_{false};
+    float    time_phase_{0.0f};
+    uint32_t modality_palette_{0};
+    bool     use_modality_palette_{false};
+
     Vulkan::VulkanDeviceInfo device_info_;
     RenderTelemetry telemetry_;
     std::chrono::high_resolution_clock::time_point last_frame_time_;

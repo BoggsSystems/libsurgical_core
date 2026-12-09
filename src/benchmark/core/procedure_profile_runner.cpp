@@ -800,7 +800,18 @@ bool ProcedureProfileRunner::load_profile_json(const std::string& json_str, std:
         return false;
     }
     cfg.fpga_bar0_safety.max_motion_um = static_cast<uint32_t>(safety_node->get_num("max_motion_um", 80.0));
-    cfg.fpga_bar0_safety.min_sdf_floor_um = static_cast<uint32_t>(safety_node->get_num("min_sdf_floor_um", 75.0));
+    double resolved_floor = safety_node->get_num("min_sdf_floor_um", 75.0);
+    if (safety_node->find("safety_floor_um") != nullptr) {
+        resolved_floor = safety_node->get_num("safety_floor_um", resolved_floor);
+    }
+    if (root.find("safety_floor_um") != nullptr) {
+        resolved_floor = root.get_num("safety_floor_um", resolved_floor);
+    } else if (const auto* sa_node = root.find("safety_ablation"); sa_node && sa_node->is_object()) {
+        if (sa_node->find("stromal_cushion_um") != nullptr) {
+            resolved_floor = sa_node->get_num("stromal_cushion_um", resolved_floor);
+        }
+    }
+    cfg.fpga_bar0_safety.min_sdf_floor_um = static_cast<uint32_t>(std::max(1.0, resolved_floor));
     cfg.fpga_bar0_safety.watchdog_timeout_ms = static_cast<uint32_t>(safety_node->get_num("watchdog_timeout_ms", 10.0));
     cfg.fpga_bar0_safety.require_foot_pedal = safety_node->get_bool("require_foot_pedal", true);
     cfg.fpga_bar0_safety.require_ecg_rwave_sync = safety_node->get_bool("require_ecg_rwave_sync", false);
@@ -879,25 +890,32 @@ bool ProcedureProfileRunner::configure_and_arm(std::string& out_error) {
     arming_report_.computed_sha256_hex =
         AI::OnnxContainerGuard::compute_file_sha256_hex(arming_report_.resolved_onnx_path);
 
-    std::string tech_priv_pem;
-    if (!AI::OnnxContainerGuard::generate_ecdsa_p256_keypair_pem(
-            tech_priv_pem, arming_report_.technician_pubkey_pem)) {
-        out_error = "Failed to generate ECDSA P-256 technician keypair";
-        return false;
-    }
-
-    arming_report_.technician_ecdsa_sig_hex = AI::OnnxContainerGuard::sign_manifest_ecdsa_p256_hex(
-        profile_.ai_container.onnx_sha256,
-        profile_.ai_container.customer_liability_signoff_id,
-        tech_priv_pem);
-
     AI::OnnxContainerManifest manifest{};
     manifest.onnx_path = arming_report_.resolved_onnx_path;
     manifest.expected_sha256_hex = profile_.ai_container.onnx_sha256;
     manifest.is_synthetic_benchmark_only = profile_.ai_container.is_synthetic_benchmark_only;
     manifest.customer_signoff_id = profile_.ai_container.customer_liability_signoff_id;
-    manifest.technician_pubkey_pem = arming_report_.technician_pubkey_pem;
-    manifest.technician_ecdsa_sig_hex = arming_report_.technician_ecdsa_sig_hex;
+
+    if (!verified_tech_pubkey_pem_.empty() && !verified_tech_sig_hex_.empty()) {
+        arming_report_.technician_pubkey_pem = verified_tech_pubkey_pem_;
+        arming_report_.technician_ecdsa_sig_hex = verified_tech_sig_hex_;
+        manifest.technician_cert_pem = verified_tech_cert_pem_;
+        manifest.technician_pubkey_pem = verified_tech_pubkey_pem_;
+        manifest.technician_ecdsa_sig_hex = verified_tech_sig_hex_;
+    } else {
+        std::string tech_priv_pem;
+        if (!AI::OnnxContainerGuard::generate_ecdsa_p256_keypair_pem(
+                tech_priv_pem, arming_report_.technician_pubkey_pem)) {
+            out_error = "Failed to generate ECDSA P-256 technician keypair";
+            return false;
+        }
+        arming_report_.technician_ecdsa_sig_hex = AI::OnnxContainerGuard::sign_manifest_ecdsa_p256_hex(
+            profile_.ai_container.onnx_sha256,
+            profile_.ai_container.customer_liability_signoff_id,
+            tech_priv_pem);
+        manifest.technician_pubkey_pem = arming_report_.technician_pubkey_pem;
+        manifest.technician_ecdsa_sig_hex = arming_report_.technician_ecdsa_sig_hex;
+    }
 
     const auto hil_validation = AI::OnnxContainerGuard::validate_and_load_for_arming(
         manifest, AI::ExecutionTargetMode::VIRTUAL_HIL);

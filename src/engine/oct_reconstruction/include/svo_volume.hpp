@@ -49,8 +49,12 @@ public:
     void set_voxel(uint32_t x, uint32_t y, uint32_t z, float val) noexcept {
         if (in_bounds(static_cast<int32_t>(x), static_cast<int32_t>(y), static_cast<int32_t>(z))) {
             voxels_[index(x, y, z)] = val;
+            ++generation_;
         }
     }
+
+    [[nodiscard]] uint64_t generation() const noexcept { return generation_; }
+    void bump_generation() noexcept { ++generation_; }
 
     [[nodiscard]] float get_voxel(uint32_t x, uint32_t y, uint32_t z) const noexcept {
         if (!in_bounds(static_cast<int32_t>(x), static_cast<int32_t>(y), static_cast<int32_t>(z))) {
@@ -65,6 +69,7 @@ public:
         const size_t expected = static_cast<size_t>(width_) * depth_;
         const size_t to_copy = std::min(count, expected);
         std::memcpy(voxels_.data() + (static_cast<size_t>(y) * expected), slice_data, to_copy * sizeof(float));
+        ++generation_;
     }
 
     // Insert a contiguous 3D rolling slab starting at start_y with zero per-voxel index arithmetic
@@ -75,6 +80,7 @@ public:
         const size_t max_floats = static_cast<size_t>(clamped_slices) * slice_stride;
         const size_t to_copy = std::min(count, max_floats);
         std::memcpy(voxels_.data() + (static_cast<size_t>(start_y) * slice_stride), slab_data, to_copy * sizeof(float));
+        ++generation_;
     }
 
     // Extract horizontal en-face optical slice at depth Z
@@ -132,6 +138,7 @@ private:
     uint32_t height_;
     uint32_t depth_;
     Vec3f pitch_um_;
+    uint64_t generation_{1};
     std::vector<float> voxels_;
     std::unordered_map<std::string, std::vector<float>> aux_channels_;
 };

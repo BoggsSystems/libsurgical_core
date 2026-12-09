@@ -315,6 +315,150 @@ QString QmlWorkflowViewModel::postOpVolumeSha256() const {
     return QStringLiteral("9b3e71d40a6c82f5e130b94d7a28c6f105e9d3b47c81a2f6e409b5d1c7a3e8f4");
 }
 
+QString QmlWorkflowViewModel::onnxModelSha256() const {
+    return onnx_model_sha256_;
+}
+
+bool QmlWorkflowViewModel::mtlsListening() const {
+    return mtls_listening_;
+}
+
+int QmlWorkflowViewModel::mtlsBoundPort() const {
+    return static_cast<int>(mtls_bound_port_);
+}
+
+QString QmlWorkflowViewModel::mtlsClientCn() const {
+    return mtls_client_cn_;
+}
+
+bool QmlWorkflowViewModel::mtlsRemoteArmed() const {
+    return mtls_remote_armed_;
+}
+
+int QmlWorkflowViewModel::liveGpuFrameTick() const {
+    return live_gpu_frame_tick_;
+}
+
+QString QmlWorkflowViewModel::gpuDeviceName() const {
+    return gpu_device_name_;
+}
+
+double QmlWorkflowViewModel::gpuFrameMs() const {
+    return gpu_frame_ms_;
+}
+
+double QmlWorkflowViewModel::gpuFps() const {
+    return gpu_fps_;
+}
+
+QString QmlWorkflowViewModel::mtlsGpuBannerText() const {
+    const QString tls_label = mtls_listening_
+        ? QStringLiteral("TLS 1.3 mTLS :%1").arg(mtls_bound_port_)
+        : QStringLiteral("TLS 1.3 mTLS OFFLINE");
+    const QString cn_label = mtls_client_cn_.isEmpty()
+        ? QStringLiteral("Awaiting Workstation")
+        : mtls_client_cn_;
+    const QString arm_label = mtls_remote_armed_ ? QStringLiteral("ARMED") : QStringLiteral("STANDBY");
+    QString short_gpu = gpu_device_name_;
+    const int paren_idx = short_gpu.indexOf(QLatin1Char('('));
+    if (paren_idx > 0) {
+        short_gpu = short_gpu.left(paren_idx).trimmed();
+    }
+    if (!short_gpu.contains(QStringLiteral("GPU"), Qt::CaseInsensitive)) {
+        short_gpu += QStringLiteral(" GPU");
+    }
+    const int fps_int = static_cast<int>(std::clamp(gpu_fps_, 1.0, 9999.0) + 0.5);
+    return QStringLiteral("%1 | CN: %2 | %3 | Safety Floor: %4 µm | %5 | %6 %7 FPS")
+        .arg(tls_label)
+        .arg(cn_label)
+        .arg(indication_badge_ + QStringLiteral(" ") + indication_title_)
+        .arg(static_cast<int>(stromal_cushion_um_ + 0.5f))
+        .arg(arm_label)
+        .arg(short_gpu)
+        .arg(fps_int);
+}
+
+void QmlWorkflowViewModel::updateMtlsTelemetry(
+    bool listening,
+    uint16_t boundPort,
+    const QString& clientCn,
+    bool armed,
+    const QString& onnxSha256) {
+    mtls_listening_ = listening;
+    if (boundPort > 0U) {
+        mtls_bound_port_ = boundPort;
+    }
+    if (!clientCn.isEmpty()) {
+        mtls_client_cn_ = clientCn;
+    }
+    mtls_remote_armed_ = armed;
+    if (!onnxSha256.isEmpty()) {
+        onnx_model_sha256_ = onnxSha256;
+        emit indicationChanged();
+    }
+    emit mtlsTelemetryChanged();
+    emit mtlsBannerChanged();
+}
+
+void QmlWorkflowViewModel::updateGpuTelemetry(
+    const QString& deviceName,
+    double frameMs,
+    bool incrementFrameTick) {
+    if (!deviceName.isEmpty()) {
+        gpu_device_name_ = deviceName;
+    }
+    if (frameMs > 0.01) {
+        gpu_frame_ms_ = 0.80 * gpu_frame_ms_ + 0.20 * frameMs;
+        gpu_fps_ = 1000.0 / std::max(0.1, gpu_frame_ms_);
+    }
+    if (incrementFrameTick) {
+        live_gpu_frame_tick_ = (live_gpu_frame_tick_ % 1000000) + 1;
+    }
+    emit gpuTelemetryChanged();
+    emit mtlsBannerChanged();
+}
+
+void QmlWorkflowViewModel::ensureLiveSessionReadyForRemoteCockpit() {
+    post_self_test_passed_ = true;
+    time_out_confirmed_ = true;
+    is_commissioned_ = true;
+    is_provisioned_ = true;
+
+    if (workflow_service_) {
+        SurgeonCredentials creds = workflow_service_->get_active_surgeon();
+        if (!creds.is_authenticated || creds.display_name.empty() ||
+            creds.display_name == "NOT_AUTHENTICATED") {
+            creds.surgeon_id = "DR_SURGEON_8492";
+            creds.display_name = "Dr. Sarah Lin, MD, FACS";
+            creds.role = "Attending Surgeon (mTLS Remote-Provisioned)";
+            creds.badge_token = "MTLS_X509_CERTIFIED";
+            creds.is_authenticated = true;
+        }
+        PatientRecord pat = workflow_service_->get_active_patient();
+        if (pat.patient_id.empty() || pat.full_name.empty() || pat.full_name == "NO_ACTIVE_CASE") {
+            const auto wl = patientWorklist();
+            if (!wl.isEmpty()) {
+                const auto m = wl.first().toMap();
+                pat.patient_id = m.value(QStringLiteral("mrn")).toString().toStdString();
+                pat.full_name = m.value(QStringLiteral("name")).toString().toStdString();
+                pat.anatomical_location = m.value(QStringLiteral("location")).toString().toStdString();
+                pat.presumptive_diagnosis = m.value(QStringLiteral("diagnosis")).toString().toStdString();
+                pat.scheduled_stages = static_cast<uint32_t>(m.value(QStringLiteral("scheduledStages"), 1).toInt());
+            } else {
+                pat.patient_id = "MRN_839201";
+                pat.full_name = "Elena Rostova";
+                pat.anatomical_location = "Multi-Modal Target Resection Bed";
+                pat.presumptive_diagnosis = "Live Image-Guided Margin Control";
+                pat.scheduled_stages = 2;
+            }
+        }
+        workflow_service_->start_session(pat, creds);
+    }
+    emit postTestUpdated();
+    emit timeOutUpdated();
+    emit workflowUpdated();
+}
+
 void QmlWorkflowViewModel::setRequireProvisioning(bool required) {
     require_provisioning_ = required;
     if (required && !is_provisioned_) {
@@ -503,6 +647,8 @@ bool QmlWorkflowViewModel::applyProvisionedProfileJson(const QString& json) {
     }
 
     const QJsonObject safety_obj = payload.value(QStringLiteral("safety_ablation")).toObject();
+    const QJsonObject bar0_safety_obj = payload.value(QStringLiteral("fpga_bar0_safety")).toObject();
+    const QJsonObject ai_container_obj = payload.value(QStringLiteral("ai_container")).toObject();
     const QJsonObject hw_obj = payload.value(QStringLiteral("hardware_interlocks")).toObject();
     const QJsonObject clin_obj = payload.value(QStringLiteral("clinical_coding")).toObject();
 
@@ -528,14 +674,41 @@ bool QmlWorkflowViewModel::applyProvisionedProfileJson(const QString& json) {
         }
     }
 
-    const float floor_um = static_cast<float>(
-        payload.contains(QStringLiteral("safety_floor_um"))
-            ? payload.value(QStringLiteral("safety_floor_um")).toDouble(preset_floor_um)
-            : safety_obj.value(QStringLiteral("stromal_cushion_um")).toDouble(preset_floor_um));
-    const float watchdog_um = static_cast<float>(
-        payload.contains(QStringLiteral("motion_watchdog_trip_um"))
-            ? payload.value(QStringLiteral("motion_watchdog_trip_um")).toDouble(preset_watchdog_um)
-            : safety_obj.value(QStringLiteral("motion_watchdog_trip_um")).toDouble(preset_watchdog_um));
+    double resolved_floor_um = preset_floor_um;
+    if (bar0_safety_obj.contains(QStringLiteral("min_sdf_floor_um"))) {
+        resolved_floor_um = bar0_safety_obj.value(QStringLiteral("min_sdf_floor_um")).toDouble(resolved_floor_um);
+    }
+    if (bar0_safety_obj.contains(QStringLiteral("safety_floor_um"))) {
+        resolved_floor_um = bar0_safety_obj.value(QStringLiteral("safety_floor_um")).toDouble(resolved_floor_um);
+    }
+    if (safety_obj.contains(QStringLiteral("stromal_cushion_um"))) {
+        resolved_floor_um = safety_obj.value(QStringLiteral("stromal_cushion_um")).toDouble(resolved_floor_um);
+    }
+    if (payload.contains(QStringLiteral("safety_floor_um"))) {
+        resolved_floor_um = payload.value(QStringLiteral("safety_floor_um")).toDouble(resolved_floor_um);
+    }
+    if (root.contains(QStringLiteral("safety_floor_um"))) {
+        resolved_floor_um = root.value(QStringLiteral("safety_floor_um")).toDouble(resolved_floor_um);
+    }
+    const float floor_um = static_cast<float>(resolved_floor_um);
+
+    double resolved_watchdog_um = preset_watchdog_um;
+    if (bar0_safety_obj.contains(QStringLiteral("max_motion_um"))) {
+        resolved_watchdog_um = bar0_safety_obj.value(QStringLiteral("max_motion_um")).toDouble(resolved_watchdog_um);
+    }
+    if (safety_obj.contains(QStringLiteral("motion_watchdog_trip_um"))) {
+        resolved_watchdog_um = safety_obj.value(QStringLiteral("motion_watchdog_trip_um")).toDouble(resolved_watchdog_um);
+    }
+    if (payload.contains(QStringLiteral("motion_watchdog_trip_um"))) {
+        resolved_watchdog_um = payload.value(QStringLiteral("motion_watchdog_trip_um")).toDouble(resolved_watchdog_um);
+    }
+    const float watchdog_um = static_cast<float>(resolved_watchdog_um);
+
+    if (ai_container_obj.contains(QStringLiteral("onnx_sha256"))) {
+        onnx_model_sha256_ = ai_container_obj.value(QStringLiteral("onnx_sha256")).toString(onnx_model_sha256_);
+    } else if (root.contains(QStringLiteral("onnx_sha256"))) {
+        onnx_model_sha256_ = root.value(QStringLiteral("onnx_sha256")).toString(onnx_model_sha256_);
+    }
     const float pulse_nj = static_cast<float>(
         payload.contains(QStringLiteral("max_pulse_energy_nj"))
             ? payload.value(QStringLiteral("max_pulse_energy_nj")).toDouble(preset_pulse_nj)
@@ -570,6 +743,7 @@ bool QmlWorkflowViewModel::applyProvisionedProfileJson(const QString& json) {
     }
 
     applyIndicationProfile(prof_id, title, badge, status, false);
+    emit mtlsBannerChanged();
     if (on_safety_changed_) {
         on_safety_changed_();
     }

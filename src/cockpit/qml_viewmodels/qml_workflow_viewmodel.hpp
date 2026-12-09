@@ -58,6 +58,16 @@ class QmlWorkflowViewModel : public QObject {
     Q_PROPERTY(QString vetoReasonBadge READ vetoReasonBadge NOTIFY workflowUpdated)
     Q_PROPERTY(QString preOpVolumeSha256 READ preOpVolumeSha256 NOTIFY workflowUpdated)
     Q_PROPERTY(QString postOpVolumeSha256 READ postOpVolumeSha256 NOTIFY workflowUpdated)
+    Q_PROPERTY(QString onnxModelSha256 READ onnxModelSha256 NOTIFY indicationChanged)
+    Q_PROPERTY(bool mtlsListening READ mtlsListening NOTIFY mtlsTelemetryChanged)
+    Q_PROPERTY(int mtlsBoundPort READ mtlsBoundPort NOTIFY mtlsTelemetryChanged)
+    Q_PROPERTY(QString mtlsClientCn READ mtlsClientCn NOTIFY mtlsTelemetryChanged)
+    Q_PROPERTY(bool mtlsRemoteArmed READ mtlsRemoteArmed NOTIFY mtlsTelemetryChanged)
+    Q_PROPERTY(int liveGpuFrameTick READ liveGpuFrameTick NOTIFY gpuTelemetryChanged)
+    Q_PROPERTY(QString gpuDeviceName READ gpuDeviceName NOTIFY gpuTelemetryChanged)
+    Q_PROPERTY(double gpuFrameMs READ gpuFrameMs NOTIFY gpuTelemetryChanged)
+    Q_PROPERTY(double gpuFps READ gpuFps NOTIFY gpuTelemetryChanged)
+    Q_PROPERTY(QString mtlsGpuBannerText READ mtlsGpuBannerText NOTIFY mtlsBannerChanged)
 
 public:
     explicit QmlWorkflowViewModel(
@@ -110,6 +120,16 @@ public:
     [[nodiscard]] QString vetoReasonBadge() const;
     [[nodiscard]] QString preOpVolumeSha256() const;
     [[nodiscard]] QString postOpVolumeSha256() const;
+    [[nodiscard]] QString onnxModelSha256() const;
+    [[nodiscard]] bool mtlsListening() const;
+    [[nodiscard]] int mtlsBoundPort() const;
+    [[nodiscard]] QString mtlsClientCn() const;
+    [[nodiscard]] bool mtlsRemoteArmed() const;
+    [[nodiscard]] int liveGpuFrameTick() const;
+    [[nodiscard]] QString gpuDeviceName() const;
+    [[nodiscard]] double gpuFrameMs() const;
+    [[nodiscard]] double gpuFps() const;
+    [[nodiscard]] QString mtlsGpuBannerText() const;
 
     void setRequireProvisioning(bool required);
     void setCommissionedState(bool commissioned, std::function<void()> on_commissioned_saved = nullptr);
@@ -139,6 +159,20 @@ public:
     void setOnProfileApplied(
         std::function<void(const QString& profileId, float safetyFloorUm, float watchdogTripUm)> callback);
 
+    void updateMtlsTelemetry(
+        bool listening,
+        uint16_t boundPort,
+        const QString& clientCn,
+        bool armed,
+        const QString& onnxSha256);
+
+    void updateGpuTelemetry(
+        const QString& deviceName,
+        double frameMs,
+        bool incrementFrameTick = true);
+
+    void ensureLiveSessionReadyForRemoteCockpit();
+
     Q_INVOKABLE bool applyProvisionedProfileJson(const QString& json);
     Q_INVOKABLE bool selectDemoProfile(const QString& profileId);
     Q_INVOKABLE void bootProvisionedWorkstation();
@@ -165,6 +199,9 @@ signals:
     void workflowUpdated();
     void pacsExportStatusChanged();
     void indicationChanged();
+    void mtlsTelemetryChanged();
+    void gpuTelemetryChanged();
+    void mtlsBannerChanged();
 
 private:
     std::shared_ptr<ISurgicalWorkflowService> workflow_service_;
@@ -200,6 +237,15 @@ private:
     QString sensor_modality_label_{"8-Slot Universal Sensor Multiplexer (64³ Zero-Copy)"};
     QString actuator_phy_label_{"6-Channel Multi-PHY FPGA Demux (<2 µs SAF-01 Gate)"};
     int profile_revision_{1};
+    QString onnx_model_sha256_{};
+    bool mtls_listening_{false};
+    uint16_t mtls_bound_port_{8443};
+    QString mtls_client_cn_{"Awaiting Workstation"};
+    bool mtls_remote_armed_{false};
+    int live_gpu_frame_tick_{1};
+    QString gpu_device_name_{"Apple M2 (Metal Hardware GPU Compute)"};
+    double gpu_frame_ms_{2.5};
+    double gpu_fps_{400.0};
     std::function<void(const QString& profileId, float safetyFloorUm, float watchdogTripUm)> on_profile_applied_;
 };
 

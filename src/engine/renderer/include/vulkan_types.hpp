@@ -55,6 +55,7 @@ struct QueueTransferBarrier {
 enum class ComputeBackendMode : uint8_t {
     NATIVE_VULKAN_1_3,
     MOLTENVK_PORTABILITY,
+    APPLE_METAL_HARDWARE_GPU,
     HEADLESS_SIMD_FALLBACK
 };
 
@@ -67,6 +68,7 @@ struct VulkanDeviceInfo {
     uint32_t api_version{0x00403000}; // Vulkan 1.3 Compute Layout Target
     ComputeBackendMode backend_mode{ComputeBackendMode::HEADLESS_SIMD_FALLBACK};
     bool is_native_vulkan_linked{false};
+    bool is_hardware_gpu{false};
     bool timeline_semaphore_supported{true};
     bool push_descriptors_supported{true};
     uint32_t max_compute_workgroup_size[3]{1024, 1024, 64};

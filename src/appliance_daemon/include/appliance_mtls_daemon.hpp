@@ -5,6 +5,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -45,6 +46,25 @@ public:
     /// Deterministically generates an OpenSSL ECDSA P-256 Root CA, Server Cert, Workstation Client Cert, and Rogue CA Client Cert.
     [[nodiscard]] static MtlsTestPkiBundle generate_test_mtls_bundle();
 
+    /// Returns $SURGICAL_MTLS_PKI_DIR if set and non-empty, otherwise $HOME/.surgical_core/mtls_pki.
+    [[nodiscard]] static std::string default_shared_pki_directory();
+
+    /**
+     * @brief Atomically bootstraps or loads the 5 shared mTLS PEM files in `pki_dir`:
+     *   - root_ca_cert.pem
+     *   - server_cert.pem
+     *   - server_privkey.pem             (chmod 0600)
+     *   - workstation_client_cert.pem
+     *   - workstation_client_privkey.pem (chmod 0600)
+     *
+     * Uses an exclusive POSIX flock + `.tmp.<pid>` + `rename()` so concurrent startup with
+     * `surgical_admin_workstation` is 100% race-free.
+     */
+    static bool ensure_shared_pki_directory(
+        const std::string& pki_dir,
+        MtlsTestPkiBundle& out_bundle,
+        std::string& out_error);
+
     /// Computes lowercase 64-hex-character SHA-256 DER fingerprint of a PEM X.509 certificate.
     [[nodiscard]] static std::string compute_x509_sha256_fingerprint_hex(const std::string& cert_pem);
 
@@ -82,6 +102,28 @@ struct ApplianceHttpResponse {
     std::string error_message;
 };
 
+struct LiveApplianceState {
+    std::string event;              // "DEPLOYED", "DEPLOYED_AND_ARMED", "ARMED", "DISARMED", "STEPPED", "SAF01_TRIPPED"
+    bool        profile_deployed{false};
+    bool        armed{false};
+    bool        saf01_latched{false};
+    std::string profile_id;
+    std::string indication_id;
+    std::string display_name;
+    std::string modality_label;
+    uint32_t    active_phy{0};
+    std::string active_phy_driver{"unconfigured"};
+    uint32_t    safety_floor_um{150};
+    uint32_t    max_motion_um{80};
+    int32_t     last_min_sdf_um{0};
+    uint64_t    ticks_executed{0};
+    std::string onnx_sha256;
+    std::string client_cn;
+    std::string client_cert_sha256;
+    std::string tls_version;
+    std::string raw_profile_json;
+};
+
 /**
  * @brief Real POSIX TCP + OpenSSL TLS 1.3 Mutual-TLS (`:8443`) Surgical Appliance Daemon.
  *
@@ -92,11 +134,16 @@ struct ApplianceHttpResponse {
  */
 class ApplianceMtlsDaemon {
 public:
+    using StateChangeCallback = std::function<void(const LiveApplianceState&)>;
+
     explicit ApplianceMtlsDaemon(ApplianceDaemonConfig config);
     ~ApplianceMtlsDaemon();
 
     ApplianceMtlsDaemon(const ApplianceMtlsDaemon&) = delete;
     ApplianceMtlsDaemon& operator=(const ApplianceMtlsDaemon&) = delete;
+
+    void set_state_change_callback(StateChangeCallback cb);
+    [[nodiscard]] LiveApplianceState current_state() const;
 
     bool start(std::string& out_error);
     void stop() noexcept;
@@ -151,6 +198,7 @@ public:
 
     [[nodiscard]] ApplianceHttpResponse get_health() const;
     [[nodiscard]] ApplianceHttpResponse deploy_profile(const std::string& profile_packet_json) const;
+    [[nodiscard]] ApplianceHttpResponse deploy_and_arm(const std::string& profile_packet_json) const;
     [[nodiscard]] ApplianceHttpResponse arm() const;
     [[nodiscard]] ApplianceHttpResponse step(uint32_t ticks = 1) const;
     [[nodiscard]] ApplianceHttpResponse disarm() const;

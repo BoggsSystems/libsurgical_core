@@ -110,6 +110,29 @@ Rectangle {
             }
         }
 
+        // Live TLS 1.3 mTLS :8443 & Apple M2 Hardware GPU Status Banner
+        Rectangle {
+            Layout.fillWidth: true
+            height: 30
+            radius: 6
+            color: (root.workflowViewModel && root.workflowViewModel.mtlsRemoteArmed) ? "#052e2b" : "#0b192c"
+            border.color: (root.workflowViewModel && root.workflowViewModel.mtlsRemoteArmed) ? "#14b8a6" : "#0284c7"
+            border.width: 1
+
+            Text {
+                anchors.fill: parent
+                anchors.leftMargin: 14
+                anchors.rightMargin: 14
+                verticalAlignment: Text.AlignVCenter
+                elide: Text.ElideRight
+                text: root.workflowViewModel ? root.workflowViewModel.mtlsGpuBannerText : ""
+                font.pixelSize: 11
+                font.bold: true
+                font.family: "Menlo"
+                color: (root.workflowViewModel && root.workflowViewModel.mtlsRemoteArmed) ? "#5eead4" : "#7dd3fc"
+            }
+        }
+
         // Compact RUO Multi-Modal Profile & <2 us FPGA Fault-Injection Bar
         RuoControlBar {
             Layout.fillWidth: true

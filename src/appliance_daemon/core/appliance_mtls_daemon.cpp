@@ -1,10 +1,13 @@
 #include "appliance_mtls_daemon.hpp"
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <sys/file.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <openssl/asn1.h>
@@ -20,6 +23,7 @@
 #include <algorithm>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -643,6 +647,235 @@ std::string AppliancePkiGenerator::extract_x509_common_name(const std::string& c
     return cn;
 }
 
+std::string AppliancePkiGenerator::default_shared_pki_directory() {
+    if (const char* env_dir = std::getenv("SURGICAL_MTLS_PKI_DIR")) {
+        if (env_dir[0] != '\0') {
+            return std::string(env_dir);
+        }
+    }
+    if (const char* home = std::getenv("HOME")) {
+        if (home[0] != '\0') {
+            return std::string(home) + "/.surgical_core/mtls_pki";
+        }
+    }
+    return "/tmp/.surgical_core/mtls_pki";
+}
+
+namespace {
+
+std::string read_file_to_string_pki(const std::string& path) {
+    std::ifstream in(path, std::ios::in | std::ios::binary);
+    if (!in.is_open()) {
+        return {};
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+bool extract_pubkey_from_x509_pem(const std::string& cert_pem, std::string& out_pub_pem) {
+    out_pub_pem.clear();
+    X509* cert = parse_x509_pem(cert_pem);
+    if (!cert) {
+        return false;
+    }
+    EVP_PKEY* pkey = X509_get_pubkey(cert);
+    X509_free(cert);
+    if (!pkey) {
+        return false;
+    }
+    BIO* bio = BIO_new(BIO_s_mem());
+    if (!bio) {
+        EVP_PKEY_free(pkey);
+        return false;
+    }
+    bool ok = (PEM_write_bio_PUBKEY(bio, pkey) == 1);
+    if (ok) {
+        BUF_MEM* mem = nullptr;
+        BIO_get_mem_ptr(bio, &mem);
+        if (mem && mem->data && mem->length > 0) {
+            out_pub_pem.assign(mem->data, mem->length);
+        } else {
+            ok = false;
+        }
+    }
+    BIO_free(bio);
+    EVP_PKEY_free(pkey);
+    return ok;
+}
+
+bool write_file_atomic_mode(
+    const std::string& target_path,
+    const std::string& content,
+    mode_t mode,
+    std::string& out_error) {
+    const std::string tmp_path =
+        target_path + ".tmp." + std::to_string(static_cast<long long>(::getpid())) + "." +
+        std::to_string(monotonic_now_ns());
+
+    const int fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, mode);
+    if (fd < 0) {
+        out_error = "Failed to open temporary PKI file: " + tmp_path;
+        return false;
+    }
+    (void)::fchmod(fd, mode);
+
+    size_t written = 0;
+    while (written < content.size()) {
+        const ssize_t n = ::write(fd, content.data() + written, content.size() - written);
+        if (n <= 0) {
+            ::close(fd);
+            (void)::unlink(tmp_path.c_str());
+            out_error = "Failed writing temporary PKI file: " + tmp_path;
+            return false;
+        }
+        written += static_cast<size_t>(n);
+    }
+
+    (void)::fsync(fd);
+    ::close(fd);
+
+    if (::rename(tmp_path.c_str(), target_path.c_str()) != 0) {
+        (void)::unlink(tmp_path.c_str());
+        out_error = "Atomic rename failed for PKI file: " + target_path;
+        return false;
+    }
+    (void)::chmod(target_path.c_str(), mode);
+    return true;
+}
+
+std::string resolve_modality_label_for_profile(const Benchmark::WorkstationProfileConfig& prof) {
+    if (!prof.display_name.empty()) {
+        return prof.display_name;
+    }
+    if (prof.profile_id.find("ultrasound") != std::string::npos ||
+        prof.profile_id.find("hifu") != std::string::npos) {
+        return "3D Ultrasound + HIFU";
+    }
+    if (prof.profile_id.find("fluorescence") != std::string::npos ||
+        prof.profile_id.find("robot") != std::string::npos) {
+        return "NIR Fluorescence + 6-DoF Robot";
+    }
+    if (prof.profile_id.find("ivus") != std::string::npos ||
+        prof.profile_id.find("pulsed_field") != std::string::npos) {
+        return "Rotational IVUS + ECG Pulsed-Field IRE";
+    }
+    if (prof.profile_id.find("oct") != std::string::npos ||
+        prof.profile_id.find("laser") != std::string::npos) {
+        return "OCT + Femtosecond Laser";
+    }
+    return prof.profile_id.empty() ? "Unprovisioned" : prof.profile_id;
+}
+
+} // namespace
+
+bool AppliancePkiGenerator::ensure_shared_pki_directory(
+    const std::string& pki_dir,
+    MtlsTestPkiBundle& out_bundle,
+    std::string& out_error) {
+    out_error.clear();
+    if (pki_dir.empty()) {
+        out_error = "pki_dir must not be empty";
+        return false;
+    }
+
+    std::error_code ec;
+    std::filesystem::create_directories(pki_dir, ec);
+    if (ec) {
+        out_error = "Failed to create shared PKI directory '" + pki_dir + "': " + ec.message();
+        return false;
+    }
+    (void)::chmod(pki_dir.c_str(), 0700);
+
+    const std::string lock_path = pki_dir + "/.pki_bootstrap.lock";
+    const int lock_fd = ::open(lock_path.c_str(), O_CREAT | O_RDWR, 0600);
+    if (lock_fd < 0) {
+        out_error = "Failed to open PKI bootstrap lock file: " + lock_path;
+        return false;
+    }
+    if (::flock(lock_fd, LOCK_EX) != 0) {
+        ::close(lock_fd);
+        out_error = "Failed to acquire exclusive flock on PKI bootstrap lock: " + lock_path;
+        return false;
+    }
+
+    struct FlockGuard {
+        int fd;
+        ~FlockGuard() {
+            if (fd >= 0) {
+                (void)::flock(fd, LOCK_UN);
+                ::close(fd);
+            }
+        }
+    } lock_guard{lock_fd};
+
+    const std::string p_root_ca    = pki_dir + "/root_ca_cert.pem";
+    const std::string p_srv_cert   = pki_dir + "/server_cert.pem";
+    const std::string p_srv_key    = pki_dir + "/server_privkey.pem";
+    const std::string p_cli_cert   = pki_dir + "/workstation_client_cert.pem";
+    const std::string p_cli_key    = pki_dir + "/workstation_client_privkey.pem";
+
+    const std::string ex_root_ca  = read_file_to_string_pki(p_root_ca);
+    const std::string ex_srv_cert = read_file_to_string_pki(p_srv_cert);
+    const std::string ex_srv_key  = read_file_to_string_pki(p_srv_key);
+    const std::string ex_cli_cert = read_file_to_string_pki(p_cli_cert);
+    const std::string ex_cli_key  = read_file_to_string_pki(p_cli_key);
+
+    if (!ex_root_ca.empty() && !ex_srv_cert.empty() && !ex_srv_key.empty() &&
+        !ex_cli_cert.empty() && !ex_cli_key.empty()) {
+        std::string srv_pub;
+        std::string cli_pub;
+        std::string ca_pub;
+        const bool chain_valid =
+            AI::OnnxContainerGuard::verify_x509_cert_signed_by_authority(
+                ex_srv_cert, ex_root_ca, &srv_pub) &&
+            AI::OnnxContainerGuard::verify_x509_cert_signed_by_authority(
+                ex_cli_cert, ex_root_ca, &cli_pub) &&
+            extract_pubkey_from_x509_pem(ex_root_ca, ca_pub);
+        EVP_PKEY* sk = parse_privkey_pem(ex_srv_key);
+        EVP_PKEY* ck = parse_privkey_pem(ex_cli_key);
+        const bool keys_valid = (sk != nullptr) && (ck != nullptr);
+        if (sk) EVP_PKEY_free(sk);
+        if (ck) EVP_PKEY_free(ck);
+
+        if (chain_valid && keys_valid) {
+            (void)::chmod(p_srv_key.c_str(), 0600);
+            (void)::chmod(p_cli_key.c_str(), 0600);
+            out_bundle = MtlsTestPkiBundle{};
+            out_bundle.root_ca_cert_pem               = ex_root_ca;
+            out_bundle.root_ca_pubkey_pem             = ca_pub;
+            out_bundle.server_cert_pem                = ex_srv_cert;
+            out_bundle.server_privkey_pem             = ex_srv_key;
+            out_bundle.server_pubkey_pem              = srv_pub;
+            out_bundle.workstation_client_cert_pem    = ex_cli_cert;
+            out_bundle.workstation_client_privkey_pem = ex_cli_key;
+            out_bundle.workstation_client_pubkey_pem  = cli_pub;
+            return true;
+        }
+    }
+
+    MtlsTestPkiBundle generated = generate_test_mtls_bundle();
+    if (generated.root_ca_cert_pem.empty() ||
+        generated.server_cert_pem.empty() ||
+        generated.server_privkey_pem.empty() ||
+        generated.workstation_client_cert_pem.empty() ||
+        generated.workstation_client_privkey_pem.empty()) {
+        out_error = "OpenSSL ECDSA P-256 PKI bundle generation failed";
+        return false;
+    }
+
+    if (!write_file_atomic_mode(p_root_ca, generated.root_ca_cert_pem, 0644, out_error) ||
+        !write_file_atomic_mode(p_srv_cert, generated.server_cert_pem, 0644, out_error) ||
+        !write_file_atomic_mode(p_srv_key, generated.server_privkey_pem, 0600, out_error) ||
+        !write_file_atomic_mode(p_cli_cert, generated.workstation_client_cert_pem, 0644, out_error) ||
+        !write_file_atomic_mode(p_cli_key, generated.workstation_client_privkey_pem, 0600, out_error)) {
+        return false;
+    }
+
+    out_bundle = std::move(generated);
+    return true;
+}
+
 // ===========================================================================
 // ApplianceMtlsDaemon
 // ===========================================================================
@@ -660,9 +893,46 @@ struct ApplianceMtlsDaemon::Impl {
     double      last_onnx_ms{0.0};
     int32_t     last_min_sdf_um{0};
     uint32_t    stale_slot_mask{0};
+    std::string last_client_cn;
+    std::string last_client_sha256;
+    std::string last_tls_version;
+    std::string last_raw_profile_json;
+
+    mutable std::mutex callback_mutex;
+    StateChangeCallback state_callback;
 
     mutable std::mutex audit_mutex;
     std::vector<MtlsAuditRecord> audit_records;
+
+    [[nodiscard]] LiveApplianceState snapshot_locked(const std::string& event_name) const {
+        LiveApplianceState st{};
+        st.event              = event_name;
+        st.profile_deployed   = profile_deployed;
+        st.armed              = armed;
+        st.saf01_latched      = saf01_latched;
+        st.last_min_sdf_um    = last_min_sdf_um;
+        st.ticks_executed     = ticks_executed;
+        st.client_cn          = last_client_cn;
+        st.client_cert_sha256 = last_client_sha256;
+        st.tls_version        = last_tls_version;
+        st.raw_profile_json   = last_raw_profile_json;
+
+        if (profile_deployed && runner) {
+            const auto& prof      = runner->profile();
+            st.profile_id         = prof.profile_id;
+            st.indication_id      = prof.indication_id;
+            st.display_name       = prof.display_name;
+            st.modality_label     = resolve_modality_label_for_profile(prof);
+            st.safety_floor_um    = prof.fpga_bar0_safety.min_sdf_floor_um;
+            st.max_motion_um      = prof.fpga_bar0_safety.max_motion_um;
+            st.onnx_sha256        = prof.ai_container.onnx_sha256;
+            if (!prof.actuator_phys.empty()) {
+                st.active_phy        = prof.actuator_phys.front().phy_id;
+                st.active_phy_driver = prof.actuator_phys.front().driver_id;
+            }
+        }
+        return st;
+    }
 
     ~Impl() {
         if (ssl_ctx) {
@@ -702,6 +972,16 @@ ApplianceMtlsDaemon::ApplianceMtlsDaemon(ApplianceDaemonConfig config)
 
 ApplianceMtlsDaemon::~ApplianceMtlsDaemon() {
     stop();
+}
+
+void ApplianceMtlsDaemon::set_state_change_callback(StateChangeCallback cb) {
+    std::lock_guard<std::mutex> lock(impl_->callback_mutex);
+    impl_->state_callback = std::move(cb);
+}
+
+LiveApplianceState ApplianceMtlsDaemon::current_state() const {
+    std::lock_guard<std::mutex> lock(impl_->state_mutex);
+    return impl_->snapshot_locked("SNAPSHOT");
 }
 
 bool ApplianceMtlsDaemon::start(std::string& out_error) {
@@ -988,6 +1268,8 @@ void ApplianceMtlsDaemon::handle_client_connection(int client_fd) {
     int resp_status = 200;
     std::string resp_json;
     std::string audit_detail = "OK";
+    bool fire_state_cb = false;
+    LiveApplianceState cb_state{};
 
     {
         std::lock_guard<std::mutex> lock(impl_->state_mutex);
@@ -996,9 +1278,17 @@ void ApplianceMtlsDaemon::handle_client_connection(int client_fd) {
             const auto& prof = impl_->runner->profile();
             uint32_t active_phy = 0;
             std::string active_phy_driver = "unconfigured";
-            if (impl_->profile_deployed && !prof.actuator_phys.empty()) {
-                active_phy = prof.actuator_phys.front().phy_id;
-                active_phy_driver = prof.actuator_phys.front().driver_id;
+            std::string modality_label = "Unprovisioned";
+            uint32_t safety_floor_um = 0;
+            std::string onnx_sha256;
+            if (impl_->profile_deployed) {
+                modality_label = resolve_modality_label_for_profile(prof);
+                safety_floor_um = prof.fpga_bar0_safety.min_sdf_floor_um;
+                onnx_sha256 = prof.ai_container.onnx_sha256;
+                if (!prof.actuator_phys.empty()) {
+                    active_phy = prof.actuator_phys.front().phy_id;
+                    active_phy_driver = prof.actuator_phys.front().driver_id;
+                }
             }
             const double mean_loop_ms =
                 (impl_->ticks_executed > 0)
@@ -1009,10 +1299,13 @@ void ApplianceMtlsDaemon::handle_client_connection(int client_fd) {
             js << "{"
                << "\"status\":\"OK\","
                << "\"profile_id\":\"" << json_escape(impl_->profile_deployed ? prof.profile_id : "") << "\","
+               << "\"modality_label\":\"" << json_escape(modality_label) << "\","
                << "\"armed\":" << (impl_->armed ? "true" : "false") << ","
                << "\"saf01_latched\":" << (impl_->saf01_latched ? "true" : "false") << ","
                << "\"active_phy\":" << active_phy << ","
                << "\"active_phy_driver\":\"" << json_escape(active_phy_driver) << "\","
+               << "\"safety_floor_um\":" << safety_floor_um << ","
+               << "\"onnx_sha256\":\"" << json_escape(onnx_sha256) << "\","
                << "\"ticks_executed\":" << impl_->ticks_executed << ","
                << "\"mean_loop_ms\":" << std::fixed << std::setprecision(4) << mean_loop_ms << ","
                << "\"last_min_sdf_um\":" << impl_->last_min_sdf_um << ","
@@ -1023,7 +1316,8 @@ void ApplianceMtlsDaemon::handle_client_connection(int client_fd) {
                << "}";
             resp_status = 200;
             resp_json = js.str();
-        } else if (method == "POST" && path == "/api/v1/profile/deploy") {
+        } else if (method == "POST" &&
+                   (path == "/api/v1/profile/deploy" || path == "/api/v1/profile/deploy_and_arm")) {
             MiniJson root;
             MiniJsonParser parser(body);
             if (!parser.parse(root) || root.kind != MiniJson::Kind::Object) {
@@ -1221,6 +1515,9 @@ void ApplianceMtlsDaemon::handle_client_connection(int client_fd) {
                         if (!guard_ok) {
                             crypto_ok = false;
                             crypto_reason = guard_reason;
+                        } else {
+                            candidate->set_verified_signer_credentials(
+                                effective_cert_pem, certified_leaf_pub, manifest_sig_hex);
                         }
                     }
 
@@ -1230,33 +1527,84 @@ void ApplianceMtlsDaemon::handle_client_connection(int client_fd) {
                         resp_json = "{\"status\":\"FORBIDDEN\",\"deployed\":false,\"reason\":\"" +
                                     json_escape(crypto_reason) + "\"}";
                     } else {
-                        impl_->runner = std::move(candidate);
-                        impl_->profile_deployed = true;
-                        impl_->armed = false;
-                        impl_->saf01_latched = false;
-                        impl_->ticks_executed = 0;
-                        impl_->cumulative_loop_ms = 0.0;
-                        impl_->last_onnx_ms = 0.0;
-                        impl_->last_min_sdf_um = 0;
-                        impl_->stale_slot_mask = 0;
+                        // Apply optional custom safety_floor_um override from outer deploy envelope
+                        if (root.find("safety_floor_um") != nullptr) {
+                            const double req_floor = root.get_num("safety_floor_um", 0.0);
+                            if (req_floor > 0.0) {
+                                candidate->set_safety_floor_um(static_cast<uint32_t>(req_floor));
+                            }
+                        }
 
-                        const auto& prof = impl_->runner->profile();
-                        audit_detail = "DEPLOYED:" + prof.profile_id;
-                        std::ostringstream js;
-                        js << "{"
-                           << "\"status\":\"DEPLOYED\","
-                           << "\"deployed\":true,"
-                           << "\"profile_id\":\"" << json_escape(prof.profile_id) << "\","
-                           << "\"indication_id\":\"" << json_escape(prof.indication_id) << "\","
-                           << "\"schema_version\":\"" << json_escape(prof.schema_version) << "\","
-                           << "\"onnx_sha256\":\"" << json_escape(prof.ai_container.onnx_sha256) << "\","
-                           << "\"sensor_slots\":" << prof.sensor_slots.size() << ","
-                           << "\"active_phy\":" << (prof.actuator_phys.empty() ? 0U : prof.actuator_phys.front().phy_id) << ","
-                           << "\"client_cn\":\"" << json_escape(client_cn) << "\","
-                           << "\"client_cert_sha256\":\"" << client_sha256 << "\""
-                           << "}";
-                        resp_status = 200;
-                        resp_json = js.str();
+                        bool want_auto_arm = (path == "/api/v1/profile/deploy_and_arm");
+                        if (root.find("auto_arm") != nullptr) {
+                            want_auto_arm = root.get_bool("auto_arm", want_auto_arm);
+                        } else if (!resolved_profile_json.empty()) {
+                            MiniJson inner_check;
+                            MiniJsonParser ip(resolved_profile_json);
+                            if (ip.parse(inner_check) && inner_check.kind == MiniJson::Kind::Object &&
+                                inner_check.find("auto_arm") != nullptr) {
+                                want_auto_arm = inner_check.get_bool("auto_arm", want_auto_arm);
+                            }
+                        }
+
+                        std::string arm_err;
+                        bool auto_armed_ok = true;
+                        if (want_auto_arm) {
+                            auto_armed_ok = candidate->configure_and_arm(arm_err);
+                        }
+
+                        if (want_auto_arm && !auto_armed_ok) {
+                            resp_status = 403;
+                            audit_detail = "DEPLOY_ARM_REJECTED:" + arm_err;
+                            resp_json = "{\"status\":\"FORBIDDEN\",\"deployed\":false,\"armed\":false,\"reason\":\"" +
+                                        json_escape(arm_err) + "\"}";
+                        } else {
+                            impl_->runner = std::move(candidate);
+                            impl_->profile_deployed = true;
+                            impl_->armed = want_auto_arm;
+                            impl_->saf01_latched = false;
+                            impl_->ticks_executed = 0;
+                            impl_->cumulative_loop_ms = 0.0;
+                            impl_->last_onnx_ms = 0.0;
+                            impl_->last_min_sdf_um = 0;
+                            impl_->stale_slot_mask = 0;
+                            impl_->last_client_cn = client_cn;
+                            impl_->last_client_sha256 = client_sha256;
+                            impl_->last_tls_version = tls_ver;
+                            impl_->last_raw_profile_json = resolved_profile_json;
+
+                            const auto& prof = impl_->runner->profile();
+                            const std::string modality_lbl = resolve_modality_label_for_profile(prof);
+                            const uint32_t floor_um = prof.fpga_bar0_safety.min_sdf_floor_um;
+                            const uint32_t act_phy = prof.actuator_phys.empty() ? 0U : prof.actuator_phys.front().phy_id;
+                            const std::string act_drv = prof.actuator_phys.empty()
+                                ? std::string("unconfigured")
+                                : prof.actuator_phys.front().driver_id;
+
+                            audit_detail = (impl_->armed ? "DEPLOYED_AND_ARMED:" : "DEPLOYED:") + prof.profile_id;
+                            std::ostringstream js;
+                            js << "{"
+                               << "\"status\":\"" << (impl_->armed ? "DEPLOYED_AND_ARMED" : "DEPLOYED") << "\","
+                               << "\"deployed\":true,"
+                               << "\"armed\":" << (impl_->armed ? "true" : "false") << ","
+                               << "\"profile_id\":\"" << json_escape(prof.profile_id) << "\","
+                               << "\"indication_id\":\"" << json_escape(prof.indication_id) << "\","
+                               << "\"modality_label\":\"" << json_escape(modality_lbl) << "\","
+                               << "\"schema_version\":\"" << json_escape(prof.schema_version) << "\","
+                               << "\"onnx_sha256\":\"" << json_escape(prof.ai_container.onnx_sha256) << "\","
+                               << "\"sensor_slots\":" << prof.sensor_slots.size() << ","
+                               << "\"active_phy\":" << act_phy << ","
+                               << "\"active_phy_driver\":\"" << json_escape(act_drv) << "\","
+                               << "\"safety_floor_um\":" << floor_um << ","
+                               << "\"client_cn\":\"" << json_escape(client_cn) << "\","
+                               << "\"client_cert_sha256\":\"" << client_sha256 << "\""
+                               << "}";
+                            resp_status = 200;
+                            resp_json = js.str();
+
+                            cb_state = impl_->snapshot_locked(impl_->armed ? "DEPLOYED_AND_ARMED" : "DEPLOYED");
+                            fire_state_cb = true;
+                        }
                     }
                 }
             }
@@ -1275,19 +1623,27 @@ void ApplianceMtlsDaemon::handle_client_connection(int client_fd) {
                 } else {
                     impl_->armed = true;
                     impl_->saf01_latched = false;
+                    impl_->last_client_cn = client_cn;
+                    impl_->last_client_sha256 = client_sha256;
+                    impl_->last_tls_version = tls_ver;
                     const auto& prof = impl_->runner->profile();
+                    const std::string modality_lbl = resolve_modality_label_for_profile(prof);
                     audit_detail = "ARMED:" + prof.profile_id;
                     std::ostringstream js;
                     js << "{"
                        << "\"status\":\"ARMED\","
                        << "\"armed\":true,"
                        << "\"profile_id\":\"" << json_escape(prof.profile_id) << "\","
+                       << "\"modality_label\":\"" << json_escape(modality_lbl) << "\","
                        << "\"active_phy\":" << (prof.actuator_phys.empty() ? 0U : prof.actuator_phys.front().phy_id) << ","
+                       << "\"safety_floor_um\":" << prof.fpga_bar0_safety.min_sdf_floor_um << ","
                        << "\"onnx_sha256\":\"" << json_escape(impl_->runner->arming_report().computed_sha256_hex) << "\","
                        << "\"client_cn\":\"" << json_escape(client_cn) << "\""
                        << "}";
                     resp_status = 200;
                     resp_json = js.str();
+                    cb_state = impl_->snapshot_locked("ARMED");
+                    fire_state_cb = true;
                 }
             }
         } else if (method == "POST" && path == "/api/v1/control/step") {
@@ -1346,19 +1702,38 @@ void ApplianceMtlsDaemon::handle_client_connection(int client_fd) {
                    << "}";
                 resp_status = 200;
                 resp_json = js.str();
+                impl_->last_client_cn = client_cn;
+                impl_->last_client_sha256 = client_sha256;
+                impl_->last_tls_version = tls_ver;
+                cb_state = impl_->snapshot_locked(impl_->saf01_latched ? "SAF01_TRIPPED" : "STEPPED");
+                fire_state_cb = true;
             }
         } else if (method == "POST" && path == "/api/v1/control/disarm") {
             impl_->armed = false;
+            impl_->last_client_cn = client_cn;
+            impl_->last_client_sha256 = client_sha256;
+            impl_->last_tls_version = tls_ver;
             audit_detail = "DISARMED";
+            const auto& prof = impl_->runner->profile();
+            const std::string modality_lbl = impl_->profile_deployed
+                ? resolve_modality_label_for_profile(prof)
+                : std::string("Unprovisioned");
             std::ostringstream js;
             js << "{"
                << "\"status\":\"DISARMED\","
                << "\"armed\":false,"
+               << "\"profile_id\":\"" << json_escape(impl_->profile_deployed ? prof.profile_id : "") << "\","
+               << "\"modality_label\":\"" << json_escape(modality_lbl) << "\","
+               << "\"active_phy\":" << ((impl_->profile_deployed && !prof.actuator_phys.empty()) ? prof.actuator_phys.front().phy_id : 0U) << ","
+               << "\"safety_floor_um\":" << (impl_->profile_deployed ? prof.fpga_bar0_safety.min_sdf_floor_um : 0U) << ","
+               << "\"onnx_sha256\":\"" << json_escape(impl_->profile_deployed ? prof.ai_container.onnx_sha256 : "") << "\","
                << "\"ticks_executed\":" << impl_->ticks_executed << ","
                << "\"client_cn\":\"" << json_escape(client_cn) << "\""
                << "}";
             resp_status = 200;
             resp_json = js.str();
+            cb_state = impl_->snapshot_locked("DISARMED");
+            fire_state_cb = true;
         } else if (method == "GET" && path == "/api/v1/blackbox/certificate") {
             const std::string raw_cert = impl_->runner->export_vv_certificate_json();
             const auto& bb = impl_->runner->blackbox_recorder();
@@ -1407,6 +1782,17 @@ void ApplianceMtlsDaemon::handle_client_connection(int client_fd) {
 
     impl_->record_audit(
         client_cn, client_sha256, tls_ver, method, path, resp_status, audit_detail);
+
+    if (fire_state_cb) {
+        StateChangeCallback cb_copy;
+        {
+            std::lock_guard<std::mutex> cb_lock(impl_->callback_mutex);
+            cb_copy = impl_->state_callback;
+        }
+        if (cb_copy) {
+            cb_copy(cb_state);
+        }
+    }
 
     std::ostringstream http_resp;
     http_resp << "HTTP/1.1 " << resp_status << " " << http_reason_phrase(resp_status) << "\r\n"
@@ -1638,6 +2024,10 @@ ApplianceHttpResponse ApplianceMtlsClient::get_health() const {
 
 ApplianceHttpResponse ApplianceMtlsClient::deploy_profile(const std::string& profile_packet_json) const {
     return request("POST", "/api/v1/profile/deploy", profile_packet_json);
+}
+
+ApplianceHttpResponse ApplianceMtlsClient::deploy_and_arm(const std::string& profile_packet_json) const {
+    return request("POST", "/api/v1/profile/deploy_and_arm", profile_packet_json);
 }
 
 ApplianceHttpResponse ApplianceMtlsClient::arm() const {

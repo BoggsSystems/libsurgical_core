@@ -30,9 +30,13 @@ void test_vulkan_device_initialization_and_push_constants() {
     auto dev_info = renderer.get_device_info();
     std::cout << "       -> Active Compute Device: " << dev_info.device_name << "\n";
     std::cout << "       -> Backend Mode: "
-              << (dev_info.backend_mode == Vulkan::ComputeBackendMode::MOLTENVK_PORTABILITY ? "MoltenVK Portability" :
+              << (dev_info.backend_mode == Vulkan::ComputeBackendMode::APPLE_METAL_HARDWARE_GPU ? "Apple Metal Hardware GPU Compute" :
+                  dev_info.backend_mode == Vulkan::ComputeBackendMode::MOLTENVK_PORTABILITY ? "MoltenVK Portability" :
                   dev_info.backend_mode == Vulkan::ComputeBackendMode::NATIVE_VULKAN_1_3 ? "Native Vulkan 1.3" : "Headless SIMD Fallback")
               << "\n";
+#if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
+    assert(dev_info.is_hardware_gpu);
+#endif
     assert(dev_info.timeline_semaphore_supported);
 
     // Setup Camera & Config

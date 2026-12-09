@@ -113,6 +113,8 @@ if(Qt6_FOUND)
         ${CMAKE_CURRENT_SOURCE_DIR}/../hal/include
         ${CMAKE_CURRENT_SOURCE_DIR}/../admin_portal/include
         ${CMAKE_CURRENT_SOURCE_DIR}/../admin_portal/storage
+        ${CMAKE_CURRENT_SOURCE_DIR}/../appliance_daemon/include
+        ${CMAKE_CURRENT_SOURCE_DIR}/../benchmark/include
     )
 
     qt_add_qml_module(surgical_cockpit_gui

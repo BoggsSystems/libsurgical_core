@@ -254,8 +254,14 @@ void test_honest_vulkan_capability_and_fast_dicom_part10_roundtrip(std::string& 
     const auto dev_info = vk_renderer.get_device_info();
     P2_ASSERT(!vk_renderer.is_native_vulkan_linked());
     P2_ASSERT(!dev_info.is_native_vulkan_linked);
+#if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
+    P2_ASSERT(dev_info.is_hardware_gpu);
+    P2_ASSERT(dev_info.backend_mode ==
+              SurgicalCore::Renderer::Vulkan::ComputeBackendMode::APPLE_METAL_HARDWARE_GPU);
+#else
     P2_ASSERT(dev_info.backend_mode ==
               SurgicalCore::Renderer::Vulkan::ComputeBackendMode::HEADLESS_SIMD_FALLBACK);
+#endif
 
     // 2. Fast <100 ms (target <20 ms) 16.7 MB outbox staging
     using namespace SurgicalCore::Clinical;

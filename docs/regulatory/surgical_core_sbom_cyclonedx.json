@@ -2,10 +2,10 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:0ae2819b-4432-532c-8554-b6d0f66034a6",
+  "serialNumber": "urn:uuid:300d929c-29f8-5d64-81f4-d8e9ba0a0b11",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-08T16:37:55Z",
+    "timestamp": "2026-12-08T20:07:10Z",
     "tools": {
       "components": [
         {
@@ -32,7 +32,7 @@
       "properties": [
         {
           "name": "fda_524b:git_revision",
-          "value": "4e35e1954dd39c993d6e2ddd5aee66285fede685"
+          "value": "7f69ab545379231572861c703a0fe33964fbef61"
         },
         {
           "name": "fda_524b:iec62304_safety_class",
@@ -93,7 +93,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "af89c10a431cd2178d5d3b17ee27963f033dc5a6895b4fffaaaee8d62a9a815d"
+          "content": "d6fd12fa8b701848ad61d53d849e17948abe775901158525ef4506928f2fa1ba"
         }
       ],
       "purl": "pkg:generic/boggssystems/surgical_ai@1.0.0",
@@ -122,7 +122,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "5e325f915c8f016c97377f3d82f85a876f9447879e5d3e0f7745bfafeebeb8a4"
+          "content": "8fd709c543ce7095bfdf823ec1b6a535208b9086cc34bbf99290c5a2efa6ea05"
         }
       ],
       "purl": "pkg:generic/boggssystems/surgical_appliance_daemon_lib@1.0.0",
@@ -151,7 +151,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "dfeb8a14a9e902de27dec9ca93ea248ea73c4506cf21dc6c59b526f35f238263"
+          "content": "54c72ce4f72fc071925727bd0e1cf03703b689dcde3206fe2f95a8ac2db56660"
         }
       ],
       "purl": "pkg:generic/boggssystems/surgical_benchmark@1.0.0",
@@ -238,7 +238,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "6c40a3558b7d5afbfe21c25e53776a1e86e0144ed5714eabeee9e281be13df87"
+          "content": "9684b3b1f7c1bec94d188fd25471371f498334024546dba36ad464e3313320aa"
         }
       ],
       "purl": "pkg:generic/boggssystems/surgical_cockpit@1.0.0",
@@ -296,7 +296,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "69b6e94a1b73da022106ce67ae9087b7a57e5161b81f116c656a9ee9272b521f"
+          "content": "103c0028b1dc51e6988d6865b7bd973602b56c196f6e5e8dd005a0ac0d76fe42"
         }
       ],
       "purl": "pkg:generic/boggssystems/surgical_reconstruction@1.0.0",
@@ -383,7 +383,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "c461f67cea3f7d8d4684e3f2860ee37eb95abdc435c74d118fadefa1d7e45ddb"
+          "content": "f90860aceecebadad30ca7531fa8fb5989a7fe41948c76d9ac222640ec0d9481"
         }
       ],
       "purl": "pkg:generic/boggssystems/surgical_renderer@1.0.0",

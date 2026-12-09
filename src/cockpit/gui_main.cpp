@@ -27,6 +27,7 @@
 #include "encrypted_local_store.hpp"
 #include "virtual_fpga_bus.hpp"
 #include "mpr_slice_image_provider.hpp"
+#include "cockpit_mtls_bridge.hpp"
 #include "qml_ai_margin_viewmodel.hpp"
 #include "qml_workflow_viewmodel.hpp"
 #include "qml_safety_viewmodel.hpp"
@@ -257,6 +258,7 @@ int main(int argc, char* argv[]) {
         float watchdog_trip_um) {
         mpr_provider->setActiveProfile(prof_id.toStdString());
         if (safety_floor_um > 0.0f) {
+            mpr_provider->setSafetyFloorUm(safety_floor_um);
             fpga_bus->write_reg32(FPGARegisters::REG_SAFETY_FLOOR_UM,
                                   static_cast<uint32_t>(safety_floor_um));
         }
@@ -269,6 +271,11 @@ int main(int argc, char* argv[]) {
         }
         safety_vm.notifySafetyStateChanged();
     });
+
+    workflow_vm.updateGpuTelemetry(
+        QString::fromStdString(mpr_provider->gpu_device_name()),
+        mpr_provider->last_gpu_frame_ms(),
+        false);
 
     QObject::connect(&engine, &QQmlApplicationEngine::warnings, [](const QList<QQmlError>& warnings) {
         for (const auto& w : warnings) {
@@ -329,6 +336,10 @@ int main(int argc, char* argv[]) {
     uint16_t biomed_port = 8443;
     std::string cart_id = "CART-01";
     std::string dicom_import_path;
+    std::string embedded_pki_dir =
+        SurgicalCore::ApplianceDaemon::AppliancePkiGenerator::default_shared_pki_directory();
+    uint16_t embedded_mtls_port = 8443;
+    bool enable_embedded_mtls_server = true;
     bool enable_biomed_sync = false;
     bool require_provisioning = false;
     bool clear_cache = false;
@@ -373,12 +384,34 @@ int main(int argc, char* argv[]) {
             tls_cfg.client_key_path = argv[++i];
         } else if (arg == "--dicom-volume" && i + 1 < argc) {
             dicom_import_path = argv[++i];
+        } else if (arg == "--pki-dir" && i + 1 < argc) {
+            embedded_pki_dir = argv[++i];
+        } else if (arg == "--mtls-port" && i + 1 < argc) {
+            embedded_mtls_port = static_cast<uint16_t>(std::stoi(argv[++i]));
+        } else if (arg == "--disable-mtls-server") {
+            enable_embedded_mtls_server = false;
         } else if (arg == "--cart-id" && i + 1 < argc) {
             cart_id = argv[++i];
         } else if (arg == "--require-provisioning") {
             require_provisioning = true;
         } else if (arg == "--clear-cache") {
             clear_cache = true;
+        }
+    }
+
+    // Embedded :8443 OpenSSL TLS 1.3 Mutual-TLS Listener & Shared PKI Bootstrap
+    auto live_mtls_bridge = std::make_unique<CockpitLiveMtlsBridge>(
+        workflow_vm, safety_vm, mpr_provider, sm, fpga_bus, watchdog);
+    if (enable_embedded_mtls_server && !enable_biomed_sync) {
+        std::string mtls_err;
+        if (live_mtls_bridge->start(embedded_pki_dir, embedded_mtls_port, mtls_err)) {
+            tls_cfg.ca_cert_pem = live_mtls_bridge->pki_bundle().root_ca_cert_pem;
+            std::cout << "[Cockpit mTLS] Embedded TLS 1.3 mTLS listener active on 127.0.0.1:"
+                      << live_mtls_bridge->bound_port()
+                      << " (Shared PKI: " << live_mtls_bridge->pki_directory() << ")\n";
+        } else {
+            std::cerr << "[Cockpit mTLS] Notice: could not bind 127.0.0.1:" << embedded_mtls_port
+                      << " (" << mtls_err << "). Pass --mtls-port <port> to bind an alternate port.\n";
         }
     }
 
@@ -394,12 +427,19 @@ int main(int argc, char* argv[]) {
         (void)mpr_provider->load_dicom_part10_volume(dicom_import_path);
     }
 
-    // Continuous live multi-frame 3D MPR sensor streaming timer (10 Hz UI slice refresh)
+    // 60 FPS (16 ms) Hardware GPU MPR + 3D Raymarched d_SDF Safety-Shell Animation Loop
     auto* live_mpr_timer = new QTimer(&app);
-    QObject::connect(live_mpr_timer, &QTimer::timeout, [mpr_provider]() {
-        (void)mpr_provider->advance_live_stream_frame();
+    QObject::connect(live_mpr_timer, &QTimer::timeout, [mpr_provider, &workflow_vm]() {
+        const QString cur = workflow_vm.currentScreen();
+        if (cur == QStringLiteral("COCKPIT") || cur == QStringLiteral("ABLATION")) {
+            (void)mpr_provider->advance_live_stream_frame();
+            workflow_vm.updateGpuTelemetry(
+                QString::fromStdString(mpr_provider->gpu_device_name()),
+                mpr_provider->last_gpu_frame_ms(),
+                true);
+        }
     });
-    live_mpr_timer->start(100);
+    live_mpr_timer->start(16);
 
     auto local_store = std::make_shared<SurgicalCore::AdminPortal::EncryptedLocalStore>();
     if (clear_cache) {

@@ -19,6 +19,10 @@
 #include "segmentation_types.hpp"
 #include "svo_volume.hpp"
 
+#if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
+#include "metal/metal_gpu_raymarcher.hpp"
+#endif
+
 namespace SurgicalCore::Cockpit {
 
 /**
@@ -43,6 +47,23 @@ public:
     void setSlicePositions(float axial_z_norm, float coronal_y_norm, float sagittal_x_norm);
     void setProjectionAngles(float rot_x_deg, float rot_y_deg);
     void setSafetyFloorBreached(bool breached);
+
+    void setSafetyFloorUm(float safety_floor_um);
+    [[nodiscard]] float safetyFloorUm() const noexcept;
+
+    void setArmedState(bool armed);
+    [[nodiscard]] bool isArmedState() const noexcept;
+
+    void setDefaultViewportResolution(uint32_t width, uint32_t height);
+
+    [[nodiscard]] double last_gpu_frame_ms() const noexcept {
+        return last_gpu_frame_ms_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] double lastGpuFrameMs() const noexcept { return last_gpu_frame_ms(); }
+    [[nodiscard]] std::string gpu_device_name() const;
+    [[nodiscard]] std::string gpuDeviceName() const { return gpu_device_name(); }
+    [[nodiscard]] bool is_hardware_gpu_active() const noexcept;
+    [[nodiscard]] uint32_t active_modality_palette() const noexcept;
 
     /// Polls the next live volumetric sensor tick and dynamically updates all 3D MPR slices & contours.
     bool advance_live_stream_frame();
@@ -76,6 +97,7 @@ private:
     void syncVolumeFromNormalizedLocked();
     void refreshInferenceAndMeshLocked();
     void rebuildMarginMeshLocked();
+    void rebuildSdfFieldLocked();
     bool runOnnxSegmentationLocked();
 
     [[nodiscard]] float sampleNormalizedLocked(int x, int y, int z) const noexcept;
@@ -102,7 +124,15 @@ private:
     SurgicalCore::Reconstruction::SVOVolume volume_;
     std::vector<float> base_norm_voxels_;
     std::vector<float> raw_norm_voxels_;
+    std::vector<float> db_xyz_voxels_;
+    std::vector<float> sdf_um_xyz_;
+    uint64_t gpu_volume_generation_{1};
+    uint64_t gpu_sdf_generation_{1};
     SurgicalCore::AI::MarginMesh margin_mesh_;
+
+#if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
+    std::unique_ptr<SurgicalCore::Renderer::Metal::MetalGpuRaymarcher> metal_gpu_;
+#endif
 
     std::unique_ptr<SurgicalCore::AI::ONNXInferenceEngine> onnx_engine_;
     std::unique_ptr<SurgicalCore::AI::MarginClearanceCalculator> clearance_calc_;
@@ -115,6 +145,12 @@ private:
     SurgicalCore::Renderer::PseudocolorMode color_mode_{
         SurgicalCore::Renderer::PseudocolorMode::DIGITAL_HE
     };
+    uint32_t modality_palette_{0};
+    float    safety_floor_um_{350.0f};
+    float    computed_min_sdf_um_{950.0f};
+    bool     armed_state_{false};
+    uint32_t default_width_{1280};
+    uint32_t default_height_{720};
 
     float axial_z_norm_{0.35f};
     float coronal_y_norm_{0.50f};
@@ -126,6 +162,7 @@ private:
     std::atomic<bool> onnx_overlay_enabled_{false};
     std::atomic<uint64_t> stream_frame_index_{0};
     std::atomic<uint64_t> rendered_frames_{0};
+    std::atomic<double> last_gpu_frame_ms_{0.0};
 };
 
 } // namespace SurgicalCore::Cockpit

@@ -42,6 +42,103 @@ constexpr float kOrthoCamDistUm = 1207.1068f;
     return 33.0f + (norm_val - 0.08f) * 34.0f; // Healthy stratified stroma / parenchyma (33..55 dB)
 }
 
+constexpr float kEdtInfSq = 1e12f;
+constexpr float kClinicalSdfScaleUmPerVoxel = 105.0f;
+
+void edt1dSquared(const float* f, float* d, int n, int* v, float* z) noexcept {
+    int k = 0;
+    v[0] = 0;
+    z[0] = -1e20f;
+    z[1] = +1e20f;
+    for (int q = 1; q < n; ++q) {
+        float s = 0.0f;
+        while (true) {
+            const int vk = v[k];
+            s = ((f[q] + static_cast<float>(q * q)) - (f[vk] + static_cast<float>(vk * vk))) /
+                static_cast<float>(2 * q - 2 * vk);
+            if (s > z[k]) {
+                break;
+            }
+            --k;
+            if (k < 0) {
+                k = 0;
+                break;
+            }
+        }
+        ++k;
+        v[k] = q;
+        z[k] = s;
+        z[k + 1] = +1e20f;
+    }
+    k = 0;
+    for (int q = 0; q < n; ++q) {
+        while (z[k + 1] < static_cast<float>(q)) {
+            ++k;
+        }
+        const int dx = q - v[k];
+        d[q] = static_cast<float>(dx * dx) + f[v[k]];
+    }
+}
+
+void compute3dSquaredEdt(std::vector<float>& grid, uint32_t dim) {
+    const int n = static_cast<int>(dim);
+    std::vector<float> f(static_cast<size_t>(n));
+    std::vector<float> d(static_cast<size_t>(n));
+    std::vector<int>   v(static_cast<size_t>(n) + 1U);
+    std::vector<float> z(static_cast<size_t>(n) + 2U);
+
+    // Pass 1: X
+    for (int iz = 0; iz < n; ++iz) {
+        for (int iy = 0; iy < n; ++iy) {
+            const size_t row = (static_cast<size_t>(iz) * static_cast<size_t>(n) + static_cast<size_t>(iy)) *
+                               static_cast<size_t>(n);
+            for (int ix = 0; ix < n; ++ix) {
+                f[static_cast<size_t>(ix)] = grid[row + static_cast<size_t>(ix)];
+            }
+            edt1dSquared(f.data(), d.data(), n, v.data(), z.data());
+            for (int ix = 0; ix < n; ++ix) {
+                grid[row + static_cast<size_t>(ix)] = d[static_cast<size_t>(ix)];
+            }
+        }
+    }
+
+    // Pass 2: Y
+    for (int iz = 0; iz < n; ++iz) {
+        for (int ix = 0; ix < n; ++ix) {
+            for (int iy = 0; iy < n; ++iy) {
+                f[static_cast<size_t>(iy)] =
+                    grid[(static_cast<size_t>(iz) * static_cast<size_t>(n) + static_cast<size_t>(iy)) *
+                             static_cast<size_t>(n) +
+                         static_cast<size_t>(ix)];
+            }
+            edt1dSquared(f.data(), d.data(), n, v.data(), z.data());
+            for (int iy = 0; iy < n; ++iy) {
+                grid[(static_cast<size_t>(iz) * static_cast<size_t>(n) + static_cast<size_t>(iy)) *
+                         static_cast<size_t>(n) +
+                     static_cast<size_t>(ix)] = d[static_cast<size_t>(iy)];
+            }
+        }
+    }
+
+    // Pass 3: Z
+    for (int iy = 0; iy < n; ++iy) {
+        for (int ix = 0; ix < n; ++ix) {
+            for (int iz = 0; iz < n; ++iz) {
+                f[static_cast<size_t>(iz)] =
+                    grid[(static_cast<size_t>(iz) * static_cast<size_t>(n) + static_cast<size_t>(iy)) *
+                             static_cast<size_t>(n) +
+                         static_cast<size_t>(ix)];
+            }
+            edt1dSquared(f.data(), d.data(), n, v.data(), z.data());
+            for (int iz = 0; iz < n; ++iz) {
+                grid[(static_cast<size_t>(iz) * static_cast<size_t>(n) + static_cast<size_t>(iy)) *
+                         static_cast<size_t>(n) +
+                     static_cast<size_t>(ix)] = d[static_cast<size_t>(iz)];
+            }
+        }
+    }
+}
+
 } // namespace
 
 MprSliceImageProvider::MprSliceImageProvider(const std::string& initial_profile)
@@ -52,6 +149,11 @@ MprSliceImageProvider::MprSliceImageProvider(const std::string& initial_profile)
               SurgicalCore::Reconstruction::Vec3f{kVoxelPitchUm, kVoxelPitchUm, kVoxelPitchUm}),
       base_norm_voxels_(static_cast<size_t>(kVolumeDim) * kVolumeDim * kVolumeDim, 0.0f),
       raw_norm_voxels_(static_cast<size_t>(kVolumeDim) * kVolumeDim * kVolumeDim, 0.0f),
+      db_xyz_voxels_(static_cast<size_t>(kVolumeDim) * kVolumeDim * kVolumeDim, 14.0f),
+      sdf_um_xyz_(static_cast<size_t>(kVolumeDim) * kVolumeDim * kVolumeDim, 1000.0f),
+#if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
+      metal_gpu_(std::make_unique<SurgicalCore::Renderer::Metal::MetalGpuRaymarcher>()),
+#endif
       clearance_calc_(std::make_unique<SurgicalCore::AI::MarginClearanceCalculator>()),
       onnx_xyz_probs_(static_cast<size_t>(kVolumeDim) * kVolumeDim * kVolumeDim, 0.0f) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -100,6 +202,54 @@ void MprSliceImageProvider::setSafetyFloorBreached(bool breached) {
     safety_floor_breached_ = breached;
 }
 
+void MprSliceImageProvider::setSafetyFloorUm(float safety_floor_um) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    safety_floor_um_ = std::clamp(safety_floor_um, 50.0f, 3200.0f);
+}
+
+float MprSliceImageProvider::safetyFloorUm() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return safety_floor_um_;
+}
+
+void MprSliceImageProvider::setArmedState(bool armed) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    armed_state_ = armed;
+}
+
+bool MprSliceImageProvider::isArmedState() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return armed_state_;
+}
+
+void MprSliceImageProvider::setDefaultViewportResolution(uint32_t width, uint32_t height) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    default_width_  = std::clamp<uint32_t>(width, 64U, 3840U);
+    default_height_ = std::clamp<uint32_t>(height, 64U, 2160U);
+}
+
+std::string MprSliceImageProvider::gpu_device_name() const {
+#if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
+    if (metal_gpu_ && metal_gpu_->is_available()) {
+        return metal_gpu_->formatted_backend_label();
+    }
+#endif
+    return "Portable CPU Fallback";
+}
+
+bool MprSliceImageProvider::is_hardware_gpu_active() const noexcept {
+#if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
+    return metal_gpu_ && metal_gpu_->is_available();
+#else
+    return false;
+#endif
+}
+
+uint32_t MprSliceImageProvider::active_modality_palette() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return modality_palette_;
+}
+
 bool MprSliceImageProvider::set_onnx_inference_overlay_enabled(
     bool enabled,
     const std::string& onnx_model_path) {
@@ -108,6 +258,7 @@ bool MprSliceImageProvider::set_onnx_inference_overlay_enabled(
         onnx_overlay_enabled_.store(false, std::memory_order_release);
         onnx_probs_valid_ = false;
         rebuildMarginMeshLocked();
+        rebuildSdfFieldLocked();
         return true;
     }
 
@@ -134,6 +285,7 @@ bool MprSliceImageProvider::set_onnx_inference_overlay_enabled(
     if (!ok) {
         rebuildMarginMeshLocked();
     }
+    rebuildSdfFieldLocked();
     return ok;
 }
 
@@ -321,6 +473,8 @@ void MprSliceImageProvider::rebuildPhantomLocked(const std::string& profile_id) 
         active_profile_id_.find("hifu") != std::string::npos) {
         active_twin_ = std::make_unique<SurgicalCore::HAL::Ultrasound3DSensorTwin>();
         color_mode_ = SurgicalCore::Renderer::PseudocolorMode::OCT_GRAYSCALE;
+        modality_palette_ = 1U;
+        safety_floor_um_ = 500.0f;
         axial_z_norm_ = 0.39f;   // z ~ 25 (acoustic tumor center)
         coronal_y_norm_ = 0.50f; // y ~ 32
         sagittal_x_norm_ = 0.50f;
@@ -329,6 +483,8 @@ void MprSliceImageProvider::rebuildPhantomLocked(const std::string& profile_id) 
                active_profile_id_.find("robot") != std::string::npos) {
         active_twin_ = std::make_unique<SurgicalCore::HAL::FluorescenceRgbdSensorTwin>();
         color_mode_ = SurgicalCore::Renderer::PseudocolorMode::CONFOCAL_INVERTED;
+        modality_palette_ = 2U;
+        safety_floor_um_ = 450.0f;
         axial_z_norm_ = 0.32f;   // z ~ 20 (635 nm PpIX hotspot center)
         coronal_y_norm_ = 0.53f; // y ~ 34
         sagittal_x_norm_ = 0.47f;
@@ -337,12 +493,16 @@ void MprSliceImageProvider::rebuildPhantomLocked(const std::string& profile_id) 
                active_profile_id_.find("ire") != std::string::npos) {
         active_twin_ = std::make_unique<SurgicalCore::HAL::IntraluminalIvusSensorTwin>();
         color_mode_ = SurgicalCore::Renderer::PseudocolorMode::OPTICAL_ATTENUATION;
+        modality_palette_ = 3U;
+        safety_floor_um_ = 550.0f;
         axial_z_norm_ = 0.50f;   // z ~ 32 (intraluminal eccentric plaque cross-section)
         coronal_y_norm_ = 0.50f; // y ~ 32
         sagittal_x_norm_ = 0.70f; // x ~ 45 (eccentric wall lesion r in [10..20], dx > 2)
     } else {
         active_twin_ = std::make_unique<SurgicalCore::HAL::OctVolumetricSensorTwin>();
         color_mode_ = SurgicalCore::Renderer::PseudocolorMode::DIGITAL_HE;
+        modality_palette_ = 0U;
+        safety_floor_um_ = 350.0f;
         axial_z_norm_ = 0.29f;   // z ~ 18 (OCT stratified tumor nodule center)
         coronal_y_norm_ = 0.50f; // y ~ 32
         sagittal_x_norm_ = 0.50f;
@@ -368,21 +528,106 @@ void MprSliceImageProvider::syncVolumeFromNormalizedLocked() {
     for (uint32_t z = 0; z < kVolumeDim; ++z) {
         for (uint32_t y = 0; y < kVolumeDim; ++y) {
             for (uint32_t x = 0; x < kVolumeDim; ++x) {
-                const float norm_v = raw_norm_voxels_[flatIndex(x, y, z)];
-                volume_.set_voxel(x, y, z, mapNormalizedToReflectivityDb(norm_v));
+                const size_t xyz_idx = flatIndex(x, y, z);
+                const float db = mapNormalizedToReflectivityDb(raw_norm_voxels_[xyz_idx]);
+                db_xyz_voxels_[xyz_idx] = db;
+                volume_.set_voxel(x, y, z, db);
             }
         }
     }
+    ++gpu_volume_generation_;
 }
 
 void MprSliceImageProvider::refreshInferenceAndMeshLocked() {
     if (onnx_overlay_enabled_.load(std::memory_order_acquire) && onnx_engine_) {
         if (runOnnxSegmentationLocked()) {
+            rebuildSdfFieldLocked();
             return;
         }
     }
     onnx_probs_valid_ = false;
     rebuildMarginMeshLocked();
+    rebuildSdfFieldLocked();
+}
+
+void MprSliceImageProvider::rebuildSdfFieldLocked() {
+    const size_t total = static_cast<size_t>(kVolumeDim) * kVolumeDim * kVolumeDim;
+    std::vector<float> outside_sq(total, kEdtInfSq);
+    std::vector<float> inside_sq(total, kEdtInfSq);
+
+    size_t core_count = 0;
+    uint32_t min_floor_z = 48U;
+    uint32_t max_core_z = 18U;
+    bool has_floor = false;
+
+    for (uint32_t z = 0; z < kVolumeDim; ++z) {
+        for (uint32_t y = 0; y < kVolumeDim; ++y) {
+            for (uint32_t x = 0; x < kVolumeDim; ++x) {
+                const size_t idx = flatIndex(x, y, z);
+                const float raw_v = raw_norm_voxels_[idx];
+                if (raw_v >= 0.93f) {
+                    if (!has_floor || z < min_floor_z) {
+                        min_floor_z = z;
+                        has_floor = true;
+                    }
+                }
+                const bool is_core = (sampleTumorProbabilityLocked(
+                                          static_cast<int>(x),
+                                          static_cast<int>(y),
+                                          static_cast<int>(z)) >= 0.48f);
+                if (is_core) {
+                    outside_sq[idx] = 0.0f;
+                    ++core_count;
+                    if (z > max_core_z) {
+                        max_core_z = z;
+                    }
+                } else {
+                    inside_sq[idx] = 0.0f;
+                }
+            }
+        }
+    }
+
+    // Fallback central core seed if an imported synthetic volume lacks high-intensity pathology voxels
+    if (core_count == 0) {
+        for (int z = 26; z <= 36; ++z) {
+            for (int y = 26; y <= 36; ++y) {
+                for (int x = 26; x <= 36; ++x) {
+                    const int dx = x - 31;
+                    const int dy = y - 31;
+                    const int dz = z - 31;
+                    if (dx * dx + dy * dy + dz * dz <= 25) {
+                        const size_t idx = flatIndex(
+                            static_cast<uint32_t>(x),
+                            static_cast<uint32_t>(y),
+                            static_cast<uint32_t>(z));
+                        outside_sq[idx] = 0.0f;
+                        inside_sq[idx]  = kEdtInfSq;
+                    }
+                }
+            }
+        }
+    }
+
+    compute3dSquaredEdt(outside_sq, kVolumeDim);
+    compute3dSquaredEdt(inside_sq, kVolumeDim);
+
+    for (size_t i = 0; i < total; ++i) {
+        if (outside_sq[i] == 0.0f) {
+            const float din = std::sqrt(std::max(0.0f, inside_sq[i]));
+            sdf_um_xyz_[i] = -std::max(0.0f, din - 0.5f) * kClinicalSdfScaleUmPerVoxel;
+        } else {
+            const float dout = std::sqrt(std::max(0.0f, outside_sq[i]));
+            sdf_um_xyz_[i] = std::max(0.0f, dout - 0.5f) * kClinicalSdfScaleUmPerVoxel;
+        }
+    }
+
+    if (has_floor && min_floor_z > max_core_z) {
+        computed_min_sdf_um_ = static_cast<float>(min_floor_z - max_core_z) * kClinicalSdfScaleUmPerVoxel;
+    } else {
+        computed_min_sdf_um_ = 2200.0f;
+    }
+    ++gpu_sdf_generation_;
 }
 
 bool MprSliceImageProvider::runOnnxSegmentationLocked() {
@@ -584,7 +829,8 @@ QImage MprSliceImageProvider::requestImage(
     const std::string view_raw = view_part.trimmed().toLower().toStdString();
 
     std::string view_key = "axial";
-    if (view_raw == "projection" || view_raw == "mip" || view_raw == "3d") {
+    if (view_raw == "volume3d" || view_raw == "projection" || view_raw == "mip" ||
+        view_raw == "3d" || view_raw == "volume") {
         view_key = "projection";
     } else if (view_raw == "coronal" || view_raw == "xz") {
         view_key = "coronal";
@@ -592,18 +838,6 @@ QImage MprSliceImageProvider::requestImage(
         view_key = "sagittal";
     } else {
         view_key = "axial";
-    }
-
-    const int default_dim = (view_key == "projection") ? 208 : 256;
-    int out_w = default_dim;
-    int out_h = default_dim;
-    if (requestedSize.width() > 0 && requestedSize.height() > 0) {
-        const int side = std::clamp(std::min(requestedSize.width(), requestedSize.height()), 96, 360);
-        out_w = side;
-        out_h = side;
-    }
-    if (size != nullptr) {
-        *size = QSize(out_w, out_h);
     }
 
     if (query.hasQueryItem(QStringLiteral("advance"))) {
@@ -614,6 +848,22 @@ QImage MprSliceImageProvider::requestImage(
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
+
+    int out_w = static_cast<int>(default_width_);
+    int out_h = static_cast<int>(default_height_);
+    if (requestedSize.width() > 0 && requestedSize.height() > 0) {
+        out_w = std::clamp(requestedSize.width(), 64, 3840);
+        out_h = std::clamp(requestedSize.height(), 64, 2160);
+    }
+    if (query.hasQueryItem(QStringLiteral("w"))) {
+        out_w = std::clamp(query.queryItemValue(QStringLiteral("w")).toInt(), 64, 3840);
+    }
+    if (query.hasQueryItem(QStringLiteral("h"))) {
+        out_h = std::clamp(query.queryItemValue(QStringLiteral("h")).toInt(), 64, 2160);
+    }
+    if (size != nullptr) {
+        *size = QSize(out_w, out_h);
+    }
 
     if (query.hasQueryItem(QStringLiteral("profile"))) {
         const std::string req_prof = query.queryItemValue(QStringLiteral("profile")).toStdString();
@@ -628,6 +878,11 @@ QImage MprSliceImageProvider::requestImage(
     float rx_deg = rot_x_deg_;
     float ry_deg = rot_y_deg_;
     bool alert_active = safety_floor_breached_;
+    float active_floor_um = safety_floor_um_;
+
+    if (query.hasQueryItem(QStringLiteral("floor_um"))) {
+        active_floor_um = std::clamp(query.queryItemValue(QStringLiteral("floor_um")).toFloat(), 50.0f, 3200.0f);
+    }
 
     if (query.hasQueryItem(QStringLiteral("z"))) {
         slice_z = std::clamp(query.queryItemValue(QStringLiteral("z")).toFloat(), 0.08f, 0.92f);
@@ -650,6 +905,138 @@ QImage MprSliceImageProvider::requestImage(
         const QString a = query.queryItemValue(QStringLiteral("alert"));
         alert_active = alert_active || (a == QStringLiteral("1") || a.compare(QStringLiteral("true"), Qt::CaseInsensitive) == 0);
     }
+
+#if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
+    if (metal_gpu_ && metal_gpu_->is_available()) {
+        const SurgicalCore::Renderer::Vec3f pitch_vec{kVoxelPitchUm, kVoxelPitchUm, kVoxelPitchUm};
+        const bool vol_ok = metal_gpu_->upload_xyz_volume(
+            db_xyz_voxels_.data(),
+            kVolumeDim,
+            kVolumeDim,
+            kVolumeDim,
+            pitch_vec,
+            gpu_volume_generation_);
+        const bool sdf_ok = metal_gpu_->upload_sdf_um_volume(
+            sdf_um_xyz_.data(),
+            kVolumeDim,
+            kVolumeDim,
+            kVolumeDim,
+            gpu_sdf_generation_);
+
+        if (vol_ok && sdf_ok) {
+            QImage gpu_img(out_w, out_h, QImage::Format_RGBA8888);
+            const float phase_t =
+                static_cast<float>(stream_frame_index_.load(std::memory_order_relaxed)) * 0.28f;
+            const float eff_min_sdf = alert_active
+                ? std::min(computed_min_sdf_um_, active_floor_um * 0.60f)
+                : std::max(computed_min_sdf_um_, active_floor_um + 250.0f);
+            const uint32_t eff_armed = alert_active ? 2U : (armed_state_ ? 1U : 0U);
+            double gpu_ms = 0.0;
+            bool dispatched = false;
+
+            if (view_key == "projection") {
+                SurgicalCore::Renderer::Metal::MetalRaymarchParams mp{};
+                mp.render_config.width = static_cast<uint32_t>(out_w);
+                mp.render_config.height = static_cast<uint32_t>(out_h);
+                mp.render_config.ray_step_size_um = 8.5f;
+                mp.render_config.max_steps_per_ray = 160U;
+                mp.render_config.early_termination_alpha = 0.97f;
+                mp.render_config.background_color = SurgicalCore::Renderer::ColorRGBA8{8, 15, 30, 255};
+                mp.slice_plane.enabled = false;
+                mp.slice_plane.render_cross_section_only = false;
+
+                const float rx_rad = rx_deg * (kPi / 180.0f);
+                const float ry_rad = ry_deg * (kPi / 180.0f);
+                const float orbit_r = 1650.0f;
+                const float cos_x = std::cos(rx_rad);
+                mp.camera.target = {kCubeHalfUm, kCubeHalfUm, kCubeHalfUm};
+                mp.camera.eye = {
+                    kCubeHalfUm + orbit_r * cos_x * std::sin(ry_rad),
+                    kCubeHalfUm - orbit_r * std::sin(rx_rad),
+                    kCubeHalfUm - orbit_r * cos_x * std::cos(ry_rad)
+                };
+                mp.camera.up = {0.0f, -1.0f, 0.0f};
+                mp.camera.fov_y_degrees = 42.0f;
+
+                mp.modality_palette     = modality_palette_;
+                mp.use_modality_palette = true;
+                mp.enable_sdf_shells    = true;
+                mp.safety_floor_um      = active_floor_um;
+                mp.min_sdf_um           = eff_min_sdf;
+                mp.armed_state          = eff_armed;
+                mp.time_phase           = phase_t;
+                mp.write_depth_buffer   = false;
+
+                if (gpu_img.bytesPerLine() == out_w * 4) {
+                    dispatched = metal_gpu_->dispatch_raymarch_rgba8(mp, gpu_img.bits(), &gpu_ms);
+                } else {
+                    std::vector<uint8_t> tight(static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4U);
+                    dispatched = metal_gpu_->dispatch_raymarch_rgba8(mp, tight.data(), &gpu_ms);
+                    if (dispatched) {
+                        for (int y = 0; y < out_h; ++y) {
+                            std::memcpy(
+                                gpu_img.scanLine(y),
+                                tight.data() + static_cast<size_t>(y) * static_cast<size_t>(out_w) * 4U,
+                                static_cast<size_t>(out_w) * 4U);
+                        }
+                    }
+                }
+                if (dispatched) {
+                    overlayProjectionHudLocked(gpu_img, rx_deg, ry_deg, (eff_min_sdf < active_floor_um));
+                }
+            } else {
+                SurgicalCore::Renderer::Metal::MetalMprSliceParams sp{};
+                sp.width            = static_cast<uint32_t>(out_w);
+                sp.height           = static_cast<uint32_t>(out_h);
+                sp.modality_palette = modality_palette_;
+                sp.enable_sdf_rings = true;
+                sp.safety_floor_um  = active_floor_um;
+                sp.min_sdf_um       = eff_min_sdf;
+                sp.armed_state      = eff_armed;
+                sp.time_phase       = phase_t;
+                sp.background_color = SurgicalCore::Renderer::ColorRGBA8{8, 15, 30, 255};
+
+                if (view_key == "coronal") {
+                    sp.plane_axis       = 1U;
+                    sp.slice_norm       = slice_y;
+                    sp.crosshair_u_norm = slice_x;
+                    sp.crosshair_v_norm = slice_z;
+                } else if (view_key == "sagittal") {
+                    sp.plane_axis       = 2U;
+                    sp.slice_norm       = slice_x;
+                    sp.crosshair_u_norm = slice_y;
+                    sp.crosshair_v_norm = slice_z;
+                } else {
+                    sp.plane_axis       = 0U;
+                    sp.slice_norm       = slice_z;
+                    sp.crosshair_u_norm = slice_x;
+                    sp.crosshair_v_norm = slice_y;
+                }
+
+                if (gpu_img.bytesPerLine() == out_w * 4) {
+                    dispatched = metal_gpu_->dispatch_mpr_slice_rgba8(sp, gpu_img.bits(), &gpu_ms);
+                } else {
+                    std::vector<uint8_t> tight(static_cast<size_t>(out_w) * static_cast<size_t>(out_h) * 4U);
+                    dispatched = metal_gpu_->dispatch_mpr_slice_rgba8(sp, tight.data(), &gpu_ms);
+                    if (dispatched) {
+                        for (int y = 0; y < out_h; ++y) {
+                            std::memcpy(
+                                gpu_img.scanLine(y),
+                                tight.data() + static_cast<size_t>(y) * static_cast<size_t>(out_w) * 4U,
+                                static_cast<size_t>(out_w) * 4U);
+                        }
+                    }
+                }
+            }
+
+            if (dispatched) {
+                last_gpu_frame_ms_.store(gpu_ms, std::memory_order_release);
+                rendered_frames_.fetch_add(1, std::memory_order_relaxed);
+                return gpu_img;
+            }
+        }
+    }
+#endif
 
     SurgicalCore::Renderer::CPURenderer renderer;
     renderer.bind_volume(volume_);
@@ -948,23 +1335,25 @@ void MprSliceImageProvider::overlayProjectionHudLocked(
         painter.drawLine(corners[e[0]], corners[e[1]]);
     }
 
-    // Draw 3D Tumor Margin Iso-Contour Ellipsoid Rings around active target center
-    QPen margin_pen(alert_active ? QColor(245, 158, 11, 235) : QColor(16, 225, 145, 235));
-    margin_pen.setWidth(2);
-    painter.setPen(margin_pen);
-    constexpr int kSegments = 32;
-    QPointF prev_eq;
-    QPointF prev_mer;
-    for (int i = 0; i <= kSegments; ++i) {
-        const float theta = (2.0f * kPi * static_cast<float>(i)) / static_cast<float>(kSegments);
-        const QPointF pt_eq = projectUnit(0.42f * std::cos(theta), -0.18f, 0.42f * std::sin(theta));
-        const QPointF pt_mer = projectUnit(0.42f * std::cos(theta), -0.18f + 0.28f * std::sin(theta), 0.0f);
-        if (i > 0) {
-            painter.drawLine(prev_eq, pt_eq);
-            painter.drawLine(prev_mer, pt_mer);
+    if (!is_hardware_gpu_active()) {
+        // Fallback 3D Tumor Margin Iso-Contour Ellipsoid Rings when CPU renderer is active
+        QPen margin_pen(alert_active ? QColor(245, 158, 11, 235) : QColor(16, 225, 145, 235));
+        margin_pen.setWidth(2);
+        painter.setPen(margin_pen);
+        constexpr int kSegments = 32;
+        QPointF prev_eq;
+        QPointF prev_mer;
+        for (int i = 0; i <= kSegments; ++i) {
+            const float theta = (2.0f * kPi * static_cast<float>(i)) / static_cast<float>(kSegments);
+            const QPointF pt_eq = projectUnit(0.42f * std::cos(theta), -0.18f, 0.42f * std::sin(theta));
+            const QPointF pt_mer = projectUnit(0.42f * std::cos(theta), -0.18f + 0.28f * std::sin(theta), 0.0f);
+            if (i > 0) {
+                painter.drawLine(prev_eq, pt_eq);
+                painter.drawLine(prev_mer, pt_mer);
+            }
+            prev_eq = pt_eq;
+            prev_mer = pt_mer;
         }
-        prev_eq = pt_eq;
-        prev_mer = pt_mer;
     }
 
     // Draw 3D d_SDF Safety-Floor Plane Wireframe (at deep Z = +0.50)

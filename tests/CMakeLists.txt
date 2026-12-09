@@ -173,6 +173,22 @@ target_compile_definitions(test_phase4_c_abi_and_fuzz_parsers PRIVATE
     SURGICAL_CORE_TEST_ROOT_DIR="${SURGICAL_CORE_ROOT_DIR}"
 )
 
+# V12: Real Apple Metal Hardware GPU 1080p/4K 3D Volume + Glowing d_SDF Shell Raymarcher & Live Cockpit mTLS Suite
+add_executable(test_v12_gpu_raymarch_and_live_cockpit_mtls test_v12_gpu_raymarch_and_live_cockpit_mtls.cpp)
+target_link_libraries(test_v12_gpu_raymarch_and_live_cockpit_mtls PRIVATE
+    surgical_appliance_daemon_lib
+    surgical_cockpit
+    surgical_clinical
+    surgical_renderer
+    surgical_benchmark
+    surgical_safety
+    surgical_ai
+    surgical_hal
+)
+target_compile_definitions(test_v12_gpu_raymarch_and_live_cockpit_mtls PRIVATE
+    SURGICAL_CORE_TEST_ROOT_DIR="${SURGICAL_CORE_ROOT_DIR}"
+)
+
 add_test(NAME SimulationTestSuite COMMAND test_simulation)
 add_test(NAME VHALTestSuite COMMAND test_vhal)
 add_test(NAME ReconstructionTestSuite COMMAND test_reconstruction)
@@ -202,6 +218,7 @@ add_test(NAME Phase1_3RtlAndPhysicalHalTestSuite COMMAND test_phase1_3_rtl_and_p
 add_test(NAME Phase1CryptoWalAndSe3RtTestSuite COMMAND test_phase1_crypto_wal_and_se3_rt)
 add_test(NAME Phase2MtlsCockpitAndDicom10TestSuite COMMAND test_phase2_mtls_cockpit_and_dicom10)
 add_test(NAME Phase4CAbiAndFuzzParsersTestSuite COMMAND test_phase4_c_abi_and_fuzz_parsers)
+add_test(NAME V12GpuRaymarchAndLiveCockpitMtlsTestSuite COMMAND test_v12_gpu_raymarch_and_live_cockpit_mtls)
 
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)

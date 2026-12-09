@@ -25,9 +25,6 @@ VulkanRenderer::VulkanRenderer(std::shared_ptr<IAsyncTimelineSynchronizer> synch
 }
 
 void VulkanRenderer::initialize_device() {
-    // Honest capability reporting: unless compiled and linked against a real Vulkan 1.3 / MoltenVK
-    // VkInstance + VkDevice dispatch backend (SURGICAL_CORE_NATIVE_VULKAN_LINKED), report the
-    // portable multi-threaded CPU-SIMD tile compute fallback explicitly without fake dlopen probing.
 #if defined(SURGICAL_CORE_NATIVE_VULKAN_LINKED)
     std::strncpy(
         device_info_.device_name,
@@ -36,7 +33,32 @@ void VulkanRenderer::initialize_device() {
     device_info_.device_name[sizeof(device_info_.device_name) - 1] = '\0';
     device_info_.backend_mode = Vulkan::ComputeBackendMode::NATIVE_VULKAN_1_3;
     device_info_.is_native_vulkan_linked = true;
+    device_info_.is_hardware_gpu = true;
     device_info_.vendor_id = 0x10DE;
+#elif defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
+    metal_raymarcher_ = std::make_unique<Metal::MetalGpuRaymarcher>();
+    if (metal_raymarcher_ && metal_raymarcher_->is_available()) {
+        const std::string label = metal_raymarcher_->formatted_backend_label();
+        std::strncpy(
+            device_info_.device_name,
+            label.c_str(),
+            sizeof(device_info_.device_name) - 1);
+        device_info_.device_name[sizeof(device_info_.device_name) - 1] = '\0';
+        device_info_.backend_mode = Vulkan::ComputeBackendMode::APPLE_METAL_HARDWARE_GPU;
+        device_info_.is_native_vulkan_linked = false;
+        device_info_.is_hardware_gpu = true;
+        device_info_.vendor_id = 0x106B; // Apple Silicon Unified GPU Vendor ID
+        return;
+    }
+    std::strncpy(
+        device_info_.device_name,
+        "Portable CPU-SIMD Tile Compute Fallback (is_native_vulkan_linked=false)",
+        sizeof(device_info_.device_name) - 1);
+    device_info_.device_name[sizeof(device_info_.device_name) - 1] = '\0';
+    device_info_.backend_mode = Vulkan::ComputeBackendMode::HEADLESS_SIMD_FALLBACK;
+    device_info_.is_native_vulkan_linked = false;
+    device_info_.is_hardware_gpu = false;
+    device_info_.vendor_id = 0x1000;
 #else
     std::strncpy(
         device_info_.device_name,
@@ -45,6 +67,7 @@ void VulkanRenderer::initialize_device() {
     device_info_.device_name[sizeof(device_info_.device_name) - 1] = '\0';
     device_info_.backend_mode = Vulkan::ComputeBackendMode::HEADLESS_SIMD_FALLBACK;
     device_info_.is_native_vulkan_linked = false;
+    device_info_.is_hardware_gpu = false;
     device_info_.vendor_id = 0x1000;
 #endif
 }
@@ -86,6 +109,58 @@ Vulkan::VulkanDeviceInfo VulkanRenderer::get_device_info() const noexcept {
 
 void VulkanRenderer::set_backend_mode(Vulkan::ComputeBackendMode mode) noexcept {
     device_info_.backend_mode = mode;
+}
+
+bool VulkanRenderer::bind_sdf_volume(
+    const float* sdf_um_xyz,
+    uint32_t width,
+    uint32_t height,
+    uint32_t depth,
+    uint64_t generation_id) {
+#if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
+    if (metal_raymarcher_ && metal_raymarcher_->is_available()) {
+        has_sdf_volume_ = metal_raymarcher_->upload_sdf_um_volume(
+            sdf_um_xyz, width, height, depth, generation_id);
+        return has_sdf_volume_;
+    }
+#else
+    (void)sdf_um_xyz;
+    (void)width;
+    (void)height;
+    (void)depth;
+    (void)generation_id;
+#endif
+    has_sdf_volume_ = false;
+    return false;
+}
+
+void VulkanRenderer::clear_sdf_volume() noexcept {
+    has_sdf_volume_ = false;
+#if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
+    if (metal_raymarcher_) {
+        metal_raymarcher_->clear_sdf_volume();
+    }
+#endif
+}
+
+void VulkanRenderer::set_sdf_shell_params(
+    float safety_floor_um,
+    float min_sdf_um,
+    bool armed,
+    float time_phase) noexcept {
+    safety_floor_um_ = safety_floor_um;
+    min_sdf_um_ = min_sdf_um;
+    armed_state_ = armed;
+    time_phase_ = time_phase;
+}
+
+void VulkanRenderer::set_modality_palette(uint32_t palette_index) noexcept {
+    modality_palette_ = palette_index;
+    use_modality_palette_ = true;
+}
+
+void VulkanRenderer::clear_modality_palette() noexcept {
+    use_modality_palette_ = false;
 }
 
 const SurgicalCore::AI::MarginMesh& VulkanRenderer::get_extracted_surface_mesh() const noexcept {
@@ -215,7 +290,6 @@ bool VulkanRenderer::render_frame(Framebuffer& target) {
     if (target.width() != config_.width || target.height() != config_.height) {
         target.resize(config_.width, config_.height);
     }
-    target.clear(config_.background_color);
 
     // 1. Camera Basis Setup
     Vec3f forward = (camera_.target - camera_.eye).normalized();
@@ -230,6 +304,43 @@ bool VulkanRenderer::render_frame(Framebuffer& target) {
     const uint32_t width = config_.width;
     const uint32_t height = config_.height;
     const uint64_t rays_cast_count = static_cast<uint64_t>(width) * height;
+    const bool need_mesh_overlay = config_.enable_ai_margin_overlay && !margin_mesh_.vertices.empty();
+
+#if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
+    if (metal_raymarcher_ && metal_raymarcher_->is_available() &&
+        device_info_.backend_mode == Vulkan::ComputeBackendMode::APPLE_METAL_HARDWARE_GPU) {
+        if (metal_raymarcher_->upload_svo_volume(*volume_)) {
+            Metal::MetalRaymarchParams mp{};
+            mp.camera               = camera_;
+            mp.slice_plane          = slice_plane_;
+            mp.render_config        = config_;
+            mp.modality_palette     = modality_palette_;
+            mp.use_modality_palette = use_modality_palette_;
+            mp.enable_sdf_shells    = has_sdf_volume_ && config_.enable_ai_margin_overlay;
+            mp.safety_floor_um      = safety_floor_um_;
+            mp.min_sdf_um           = min_sdf_um_;
+            mp.armed_state          = (min_sdf_um_ < safety_floor_um_) ? 2u : (armed_state_ ? 1u : 0u);
+            mp.time_phase           = time_phase_;
+            mp.write_depth_buffer   = need_mesh_overlay;
+
+            double gpu_ms = 0.0;
+            if (metal_raymarcher_->dispatch_raymarch(mp, target, &gpu_ms)) {
+                if (need_mesh_overlay) {
+                    render_margin_overlay(target, half_w, half_h, forward, right, up);
+                }
+                auto end_time = std::chrono::high_resolution_clock::now();
+                float elapsed_ms = std::chrono::duration<float, std::milli>(end_time - start_time).count();
+                telemetry_.frame_time_ms = elapsed_ms;
+                telemetry_.fps = (elapsed_ms > 0.0f) ? (1000.0f / elapsed_ms) : 120.0f;
+                telemetry_.rays_cast = rays_cast_count;
+                telemetry_.timeline_semaphore_value = synchronizer_->get_current_value();
+                return true;
+            }
+        }
+    }
+#endif
+
+    target.clear(config_.background_color);
 
     // 2. Parallel Workgroup Compute Raymarching
 #if defined(_OPENMP)

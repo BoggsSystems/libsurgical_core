@@ -13,7 +13,10 @@ Rectangle {
     property int q2ViewMode: 1 // 0 = HD Video, 1 = 3D Axial En Face Slice, 2 = AR Fusion (Video + 3D MPR Overlay)
     property real simTime: 0.0
     property int mprManualRev: 1
-    property int mprRevision: mprManualRev + (workflowViewModel ? workflowViewModel.profileRevision * 100 : 0)
+    property int mprRevision: mprManualRev +
+                              (workflowViewModel ? workflowViewModel.liveGpuFrameTick : 0) +
+                              (workflowViewModel ? workflowViewModel.profileRevision * 10000 : 0)
+    property int activeFloorUm: workflowViewModel ? Math.round(workflowViewModel.stromalCushionUm) : 350
     property real axialSliceNorm: 0.35
     property real coronalSliceNorm: 0.50
     property real sagittalSliceNorm: 0.55
@@ -22,11 +25,11 @@ Rectangle {
 
     Timer {
         id: simTimer
-        interval: 33 // ~30 FPS live video animation
-        running: true
+        interval: 16 // 60 FPS live Apple M2 GPU 3D volume + d_SDF safety-shell refresh
+        running: root.visible
         repeat: true
         onTriggered: {
-            root.simTime += 0.033;
+            root.simTime += 0.016;
         }
     }
 
@@ -180,9 +183,12 @@ Rectangle {
                         cache: false
                         asynchronous: false
                         smooth: true
-                        source: "image://mpr/projection?rev=" + root.mprRevision +
+                        sourceSize: Qt.size(root.soloQuadrant === 1 ? 1920 : 1280,
+                                            root.soloQuadrant === 1 ? 1080 : 720)
+                        source: "image://mpr/volume3d?rev=" + root.mprRevision +
                                 "&rx=" + Math.round(mesh3dArea.rotX) +
                                 "&ry=" + Math.round(mesh3dArea.rotY) +
+                                "&floor_um=" + root.activeFloorUm +
                                 "&alert=" + (root.hasMarginAlert ? "1" : "0")
                         visible: status === Image.Ready
                     }
@@ -636,8 +642,11 @@ Rectangle {
                             cache: false
                             asynchronous: false
                             smooth: true
+                            sourceSize: Qt.size(root.soloQuadrant === 2 ? 1920 : 960,
+                                                root.soloQuadrant === 2 ? 1080 : 540)
                             source: "image://mpr/axial?rev=" + root.mprRevision +
                                     "&z=" + root.axialSliceNorm.toFixed(2) +
+                                    "&floor_um=" + root.activeFloorUm +
                                     "&alert=" + (root.hasMarginAlert ? "1" : "0")
                             opacity: root.q2ViewMode === 2 ? 0.38 : 1.0
                             visible: (root.q2ViewMode === 1 || root.q2ViewMode === 2) && (status === Image.Ready)
@@ -806,8 +815,11 @@ Rectangle {
                             cache: false
                             asynchronous: false
                             smooth: true
+                            sourceSize: Qt.size(root.soloQuadrant === 3 ? 1920 : 960,
+                                                root.soloQuadrant === 3 ? 1080 : 540)
                             source: "image://mpr/coronal?rev=" + root.mprRevision +
                                     "&y=" + root.coronalSliceNorm.toFixed(2) +
+                                    "&floor_um=" + root.activeFloorUm +
                                     "&alert=" + (root.hasMarginAlert ? "1" : "0")
                             visible: status === Image.Ready
                         }
@@ -941,8 +953,11 @@ Rectangle {
                             cache: false
                             asynchronous: false
                             smooth: true
+                            sourceSize: Qt.size(root.soloQuadrant === 4 ? 1920 : 960,
+                                                root.soloQuadrant === 4 ? 1080 : 540)
                             source: "image://mpr/sagittal?rev=" + root.mprRevision +
                                     "&x=" + root.sagittalSliceNorm.toFixed(2) +
+                                    "&floor_um=" + root.activeFloorUm +
                                     "&alert=" + (root.hasMarginAlert ? "1" : "0")
                             visible: status === Image.Ready
                         }

@@ -73,6 +73,14 @@ impl CircuitBreaker {
     }
 
     pub fn force_state(&mut self, state: Option<CircuitState>) {
-        self.forced_state = state;
+        match state {
+            Some(CircuitState::Closed) => {
+                self.consecutive_failures.store(0, Ordering::Release);
+                self.forced_state = None;
+            }
+            other => {
+                self.forced_state = other;
+            }
+        }
     }
 }

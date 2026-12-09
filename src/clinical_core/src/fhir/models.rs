@@ -1,6 +1,9 @@
+use crate::http::json_escape;
+
 pub const DEFAULT_REPORT_LOINC_CODE: &str = "11526-1";
 pub const DEFAULT_PROCEDURE_SNOMED_CODE: &str = "387713003";
 
+#[derive(Debug, Clone)]
 pub struct FhirStageReport {
     pub patient_id: String,
     pub surgeon_id: String,
@@ -28,10 +31,50 @@ impl FhirStageReport {
         }
     }
 
-    /// Serializes a compliant HL7 FHIR Release 4 DiagnosticReport bundle in JSON format.
+    /// Serializes a standalone HL7 FHIR R4 Procedure resource in JSON format.
+    pub fn to_procedure_json(&self) -> String {
+        let snomed_code = json_escape(self.effective_snomed_code());
+        let patient_id = json_escape(&self.patient_id);
+        let surgeon_id = json_escape(&self.surgeon_id);
+        let ts = json_escape(&self.timestamp_utc);
+
+        let mut s = String::with_capacity(1024);
+        s.push_str("{\n");
+        s.push_str("  \"resourceType\": \"Procedure\",\n");
+        s.push_str(&format!("  \"id\": \"ablation-procedure-{}\",\n", self.stage_index));
+        s.push_str("  \"status\": \"completed\",\n");
+        s.push_str("  \"code\": {\n");
+        s.push_str("    \"coding\": [{\n");
+        s.push_str("      \"system\": \"http://snomed.info/sct\",\n");
+        s.push_str(&format!("      \"code\": \"{}\",\n", snomed_code));
+        s.push_str("      \"display\": \"Surgical resection procedure\"\n");
+        s.push_str("    }],\n");
+        s.push_str("    \"text\": \"SurgicalCore Image-Guided Resection Stage\"\n");
+        s.push_str("  },\n");
+        s.push_str(&format!("  \"subject\": {{ \"reference\": \"Patient/{}\" }},\n", patient_id));
+        s.push_str(&format!("  \"performedDateTime\": \"{}\",\n", ts));
+        s.push_str("  \"performer\": [{\n");
+        s.push_str(&format!("    \"actor\": {{ \"reference\": \"Practitioner/{}\" }}\n", surgeon_id));
+        s.push_str("  }],\n");
+        s.push_str(&format!(
+            "  \"note\": [{{ \"text\": \"Stage {}, Margin Clearance: {:.2}%, Laser Energy: {:.2} J, Ablation Depth: {:.3} mm\" }}]\n",
+            self.stage_index,
+            self.margin_clearance_percent,
+            self.laser_energy_joules,
+            self.ablation_depth_mm
+        ));
+        s.push_str("}");
+        s
+    }
+
+    /// Serializes a compliant HL7 FHIR Release 4 DiagnosticReport resource in JSON format.
     pub fn to_fhir_json(&self) -> String {
-        let loinc_code = self.effective_loinc_code();
-        let snomed_code = self.effective_snomed_code();
+        let loinc_code = json_escape(self.effective_loinc_code());
+        let snomed_code = json_escape(self.effective_snomed_code());
+        let patient_id = json_escape(&self.patient_id);
+        let surgeon_id = json_escape(&self.surgeon_id);
+        let ts = json_escape(&self.timestamp_utc);
+
         let mut s = String::with_capacity(2048);
         s.push_str("{\n");
         s.push_str("  \"resourceType\": \"DiagnosticReport\",\n");
@@ -51,10 +94,10 @@ impl FhirStageReport {
         s.push_str("      }\n    ],\n");
         s.push_str("    \"text\": \"SurgicalCore Real-Time Optical Margin Clearance Analysis\"\n");
         s.push_str("  },\n");
-        s.push_str(&format!("  \"subject\": {{\n    \"reference\": \"Patient/{}\"\n  }},\n", self.patient_id));
-        s.push_str(&format!("  \"effectiveDateTime\": \"{}\",\n", self.timestamp_utc));
+        s.push_str(&format!("  \"subject\": {{\n    \"reference\": \"Patient/{}\"\n  }},\n", patient_id));
+        s.push_str(&format!("  \"effectiveDateTime\": \"{}\",\n", ts));
         s.push_str("  \"performer\": [\n    {\n");
-        s.push_str(&format!("      \"reference\": \"Practitioner/{}\",\n", self.surgeon_id));
+        s.push_str(&format!("      \"reference\": \"Practitioner/{}\",\n", surgeon_id));
         s.push_str("      \"display\": \"Attending Surgeon\"\n");
         s.push_str("    }\n  ],\n");
         s.push_str("  \"result\": [\n");

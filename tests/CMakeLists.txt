@@ -306,6 +306,8 @@ if(IVERILOG_BIN AND VVP_BIN)
     )
 endif()
 
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests_clinical_io.cmake)
+
 
 
 

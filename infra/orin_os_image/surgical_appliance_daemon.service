@@ -1,0 +1,59 @@
+[Unit]
+Description=SurgicalCore SC-200 Orin Appliance Daemon (IEC 62304 Class C / :8443 mTLS)
+Documentation=file:///usr/share/doc/surgical_core/IEC_62304_CLASS_C_SOFTWARE_ARCHITECTURE_AND_SDS.md
+After=network-online.target tee-supplicant.service dev-surgical_fpga0.device
+Wants=network-online.target tee-supplicant.service
+Requires=dev-surgical_fpga0.device
+
+[Service]
+Type=notify
+User=surgical
+Group=surgical
+SupplementaryGroups=tee video
+
+# Real-time CPU isolation & deterministic scheduling (Zone-A cores 2-5)
+CPUAffinity=2-5
+CPUSchedulingPolicy=fifo
+CPUSchedulingPriority=85
+LimitMEMLOCK=infinity
+LimitNOFILE=65536
+MemoryAccounting=yes
+CPUAccounting=yes
+
+# Hardware watchdog supervision (paired with Zone-B FPGA SAF-01 10 ms heartbeat)
+WatchdogSec=2s
+Restart=on-failure
+RestartSec=1s
+StartLimitIntervalSec=30
+StartLimitBurst=5
+
+# Strict privilege & filesystem containment
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=no
+LockPersonality=yes
+SystemCallArchitectures=native
+ReadWritePaths=/var/lib/surgical_core /var/log/surgical_core /run/surgical_core
+
+# Explicit device allow-list: FPGA BAR0 char device + OP-TEE + GPU render node
+DevicePolicy=closed
+DeviceAllow=/dev/surgical_fpga0 rw
+DeviceAllow=/dev/tee0 rw
+DeviceAllow=/dev/teepriv0 rw
+DeviceAllow=/dev/nvhost-ctrl rw
+DeviceAllow=/dev/nvhost-ctrl-gpu rw
+DeviceAllow=/dev/nvhost-gpu rw
+DeviceAllow=/dev/nvmap rw
+
+Environment=SURGICAL_PKCS11_MODULE=/usr/lib/aarch64-linux-gnu/libckteec.so.0
+Environment=SURGICAL_MTLS_PORT=8443
+ExecStart=/usr/bin/surgical_appliance_daemon --bind 0.0.0.0 --port 8443 --pki-dir /etc/surgical_core/pki
+
+[Install]
+WantedBy=multi-user.target

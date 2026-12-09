@@ -1,10 +1,12 @@
 #pragma once
 
 #include "fpga_bus_interface.hpp"
+#include "surgical_core/security/hardware_keystore.hpp"
 #include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <type_traits>
@@ -85,6 +87,14 @@ public:
         const std::string& sealed_key_path,
         const std::array<uint8_t, 32>& kek);
 
+    /// Delegates ECDSA P-256 ledger/WAL signing to an external hardware/PKCS#11 KeyStore,
+    /// wiping any in-RAM private key PEM (`privkey_pem_`).
+    bool set_hardware_keystore(
+        std::shared_ptr<SurgicalCore::Security::IHardwareKeyStore> keystore,
+        std::string key_label = "sc200-blackbox-524b");
+
+    [[nodiscard]] bool has_hardware_keystore() const noexcept;
+
     /// Enables crash-safe append-only POSIX NVMe Write-Ahead Log (O_CREAT | O_RDWR | O_APPEND, 0600).
     /// Immediately fsyncs on any SAF-01 interlock fault frame (when fsync_on_fault == true) and every checkpoint.
     bool enable_persistent_wal(const std::string& wal_filepath, bool fsync_on_fault = true);
@@ -164,6 +174,8 @@ private:
     mutable std::mutex ledger_mutex_;
     std::string privkey_pem_;
     std::string pubkey_pem_;
+    std::shared_ptr<SurgicalCore::Security::IHardwareKeyStore> hardware_keystore_;
+    std::string hardware_key_label_{"sc200-blackbox-524b"};
     std::vector<FrozenFaultLedgerEntry> ledger_;
 
     [[nodiscard]] std::string sign_ecdsa_p256_hex(const std::string& payload) const;

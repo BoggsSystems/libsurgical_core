@@ -202,7 +202,8 @@ module sc_actuator_demux
                 piezo_spi_gap    <= 1'b0;
                 piezo_sclk_phase <= 1'b0;
             end else if (piezo_spi_active) begin
-                if (piezo_clk_div >= (PIEZO_SPI_HALF_BIT_P[15:0] - 16'd1)) begin
+                // (+1 on the counter side avoids a constant unsigned compare when HALF_BIT == 1)
+                if ((piezo_clk_div + 16'd1) >= PIEZO_SPI_HALF_BIT_P[15:0]) begin
                     piezo_clk_div <= 16'd0;
                     if (piezo_spi_gap) begin
                         piezo_spi_gap    <= 1'b0;

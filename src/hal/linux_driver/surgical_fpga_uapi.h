@@ -19,7 +19,18 @@
 #define SURGICAL_PCI_SUBVENDOR_BOGGS       0xB066
 #define SURGICAL_PCI_SUBDEVICE_SC200       0x0200
 
-// SurgicalCore OS v1.0 Memory-Mapped PCIe BAR0 Register Map (0x0000 - 0x0088)
+// SC-200 REV 2.2 PCIe Link Contract (Trenz TE0712-02, XC7A100T-2FGG484I 7-Series Integrated PCIe Block)
+//   - PCIe Gen2 5.0 GT/s (PCI_EXP_LNKSTA_CLS_5_0GB), lane width x1/x2/x4 (default x4)
+//   - 100 MHz HCSL REFCLK (MGTREFCLK)
+//   - Gen1 2.5 GT/s or narrower-than-expected width = DEGRADED (probe fails unless overridden)
+#define SURGICAL_PCIE_SPEED_CODE_2_5GT      1U   // PCI_EXP_LNKSTA_CLS_2_5GB (Gen1, degraded)
+#define SURGICAL_PCIE_SPEED_CODE_5_0GT      2U   // PCI_EXP_LNKSTA_CLS_5_0GB (Gen2, contracted)
+#define SURGICAL_PCIE_EXPECTED_SPEED_CODE   SURGICAL_PCIE_SPEED_CODE_5_0GT
+#define SURGICAL_PCIE_EXPECTED_GTS_X10      50U  // 5.0 GT/s
+#define SURGICAL_PCIE_DEFAULT_LANES         4U   // x4 default (x1/x2 builds supported)
+#define SURGICAL_PCIE_REFCLK_MHZ            100U // HCSL
+
+// SurgicalCore OS v1.0 Memory-Mapped PCIe BAR0 Register Map (0x0000 - 0x0090)
 #define SURGICAL_REG_MAGIC_ID               0x0000 // RO: 0x53434F52 ("SCOR")
 #define SURGICAL_REG_FIRMWARE_VERSION       0x0004 // RO: 0x00010000 (v1.0.0)
 #define SURGICAL_REG_SYSTEM_CONTROL         0x0008 // RW: [0]:Arm, [1]:LaserEn, [2]:Reset, [3]:ParityEn, [4]:UnderrunEn
@@ -61,6 +72,16 @@
 #define SURGICAL_REG_PACER_CYCLES           0x0080 // RW: Clock cycles per FIFO pop (0=5000 [20 kHz @ 100 MHz])
 #define SURGICAL_REG_ACTIVE_PHY_MASK        0x0084 // RW: [5:0]:Enabled PHYs, [30]:UnderrunEn, [31]:ParityEn
 #define SURGICAL_REG_FAULT_CLK_DELTA        0x0088 // RO: Latched clock-cycle delta from fault to cutoff (<=2)
+
+// SC-200 REV 2.2: 57-bit Xilinx 7-Series DNA_PORT silicon identity (0x008C - 0x0090, RO)
+#define SURGICAL_REG_SILICON_DNA_LO         0x008C // RO: dna[31:0]
+#define SURGICAL_REG_SILICON_DNA_HI         0x0090 // RO: [24:0]=dna[56:32], [30:25]=0, [31]=dna_valid
+#define SURGICAL_FPGA_REG_SILICON_DNA_LO    SURGICAL_REG_SILICON_DNA_LO
+#define SURGICAL_FPGA_REG_SILICON_DNA_HI    SURGICAL_REG_SILICON_DNA_HI
+#define SURGICAL_DNA_HI_VALID_BIT           0x80000000U
+#define SURGICAL_DNA_HI_MASK                0x01FFFFFFU            // dna[56:32]
+#define SURGICAL_DNA_57_MASK                0x01FFFFFFFFFFFFFFULL
+#define SURGICAL_DNA_SIMULATION_57          0x01A2B3C4D5E6F789ULL  // Deterministic sim/emulation DNA
 
 #define SURGICAL_FPGA_MAGIC_VAL             0x53434F52U // "SCOR" in ASCII
 #define SURGICAL_FPGA_FW_VER_VAL            0x00010000U // v1.0.0
@@ -115,6 +136,32 @@ struct surgical_driver_status {
     uint32_t irq_count;
 };
 
+// SC-200 REV 2.2 PCIe link snapshot (captured at probe from PCI_EXP_LNKSTA / PCI_EXP_LNKCAP)
+// All fields are 32-bit: identical layout for C/C++, kernel/userspace, LP64/ILP32 (48 bytes).
+struct surgical_fpga_link_info {
+    uint32_t cur_speed_code;     // PCI_EXP_LNKSTA_CLS: 1=2.5 GT/s (Gen1), 2=5.0 GT/s (Gen2), 0=unknown
+    uint32_t cur_speed_gts_x10;  // Negotiated speed in GT/s * 10 (25, 50, ...; 0=unknown)
+    uint32_t cur_width;          // PCI_EXP_LNKSTA_NLW: negotiated lanes (1, 2, 4)
+    uint32_t max_speed_code;     // PCI_EXP_LNKCAP_SLS: endpoint-capable speed code
+    uint32_t max_speed_gts_x10;  // Endpoint-capable speed in GT/s * 10
+    uint32_t max_width;          // PCI_EXP_LNKCAP_MLW: endpoint-capable lanes
+    uint32_t expected_width;     // expected_lanes module param (default 4)
+    uint32_t gen2_ok;            // 1 if negotiated speed >= 5.0 GT/s
+    uint32_t degraded;           // 1 if Gen1 or narrower than expected_width
+    uint32_t override_allowed;   // 1 if allow_degraded_link=1 (probe continued despite degradation)
+    uint32_t emulated;           // 1 in emulate_without_hw CI mode (nominal Gen2 x4 reported)
+    uint32_t reserved;
+};
+
+// SC-200 REV 2.2 57-bit DNA_PORT silicon identity (BAR0 0x08C / 0x090)
+struct surgical_fpga_silicon_dna {
+    uint32_t dna_lo;             // Raw REG_SILICON_DNA_LO
+    uint32_t dna_hi;             // Raw REG_SILICON_DNA_HI
+    uint64_t dna_57;             // ((dna_hi & 0x01FFFFFF) << 32) | dna_lo
+    uint32_t valid;              // dna_hi[31]
+    uint32_t reserved;
+};
+
 // DMA Circular Ring Buffer Constants
 #define SURGICAL_DMA_SLOT_SIZE              1048576   // 1 MB per B-scan (512 A-scans * 1024 samples * 2 bytes)
 #define SURGICAL_DMA_RING_SLOTS             4         // 4 circular frame slots
@@ -156,5 +203,10 @@ struct surgical_dma_frame_info {
 #define SURGICAL_IOC_PUSH_FRAME64_BURST     _IOW(SURGICAL_IOC_MAGIC, 24, struct surgical_actuator_frame64_burst)
 #define SURGICAL_IOC_SET_PHY_MASK           _IOW(SURGICAL_IOC_MAGIC, 25, uint32_t)
 #define SURGICAL_IOC_UPDATE_SDF_SAFETY      _IOW(SURGICAL_IOC_MAGIC, 26, struct surgical_sdf_safety_update)
+// SC-200 REV 2.2 PCIe Gen2 link & silicon identity queries
+#define SURGICAL_IOC_GET_LINK_INFO          _IOR(SURGICAL_IOC_MAGIC, 30, struct surgical_fpga_link_info)
+#define SURGICAL_IOC_GET_SILICON_DNA        _IOR(SURGICAL_IOC_MAGIC, 31, struct surgical_fpga_silicon_dna)
+#define SURGICAL_FPGA_IOC_GET_LINK_INFO     SURGICAL_IOC_GET_LINK_INFO
+#define SURGICAL_FPGA_IOC_GET_SILICON_DNA   SURGICAL_IOC_GET_SILICON_DNA
 
 #endif // SURGICAL_FPGA_UAPI_H

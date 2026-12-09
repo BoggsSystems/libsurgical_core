@@ -62,7 +62,11 @@ module sc_reg_axi_lite
     input  logic [31:0] crater_depth_um_i,
     input  logic [31:0] energy_delivered_uj_i,
     input  logic [31:0] vaporized_voxels_i,
-    input  logic [31:0] fault_clk_delta_i
+    input  logic [31:0] fault_clk_delta_i,
+
+    // SC-200 REV 2.2: 57-bit DNA_PORT silicon identity (BAR0 0x08C / 0x090)
+    input  logic [56:0] silicon_dna_i,
+    input  logic        silicon_dna_valid_i
 );
 
     logic [31:0] sys_ctrl_reg;
@@ -325,6 +329,8 @@ module sc_reg_axi_lite
                     REG_PACER_CYCLES:           s_axi_rdata <= pacer_cycles_o;
                     REG_ACTIVE_PHY_MASK:        s_axi_rdata <= active_phy_mask_o;
                     REG_FAULT_CLK_DELTA:        s_axi_rdata <= fault_clk_delta_i;
+                    REG_SILICON_DNA_LO:         s_axi_rdata <= silicon_dna_i[31:0];
+                    REG_SILICON_DNA_HI:         s_axi_rdata <= {silicon_dna_valid_i, 6'd0, silicon_dna_i[56:32]};
                     default:                    s_axi_rdata <= 32'hFFFF_FFFF;
                 endcase
             end else if (s_axi_rvalid && s_axi_rready) begin

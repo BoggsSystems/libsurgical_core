@@ -2,7 +2,12 @@
 # SurgicalCore SC200 Zone-A FPGA Non-Interactive Vivado Batch Build Script
 # Target:  Trenz TE0712-02-72I33-A (Xilinx Artix-7 XC7A100T-2FGG484I)
 # Carrier: Boggs Systems SC200-PCB-MEZZ-REV2
+# Contract: SC-200 REV 2.2 - PCIe Gen2 ONLY (5.0 GT/s per lane), x1/x2/x4 (default x4),
+#           100 MHz HCSL REFCLK on GTP Quad 216. Never Gen3 (8.0 GT/s).
 # Usage:   vivado -mode batch -source hardware/vivado/build_sc200_bitstream.tcl
+#          Optional: SC200_PCIE_LINK_WIDTH=1|2|4 (default 4)
+# NOTE:    hardware/rtl/pcie_7x_0_sim_stub.sv and tb_*.sv are SIMULATION-ONLY and are
+#          explicitly rejected below; the real pcie_7x_0 hard-block IP is generated here.
 # ==============================================================================
 
 set script_dir [file dirname [file normalize [info script]]]
@@ -14,6 +19,20 @@ set ip_dir     "$out_dir/ip"
 
 set part_name  "xc7a100tfgg484-2"
 set top_module "sc_artix7_pcie_top"
+
+# SC-200 REV 2.2 PCIe Gen2 link width (x1 / x2 / x4)
+set pcie_lanes 4
+if {[info exists ::env(SC200_PCIE_LINK_WIDTH)]} {
+    set pcie_lanes $::env(SC200_PCIE_LINK_WIDTH)
+}
+if {[lsearch -exact {1 2 4} $pcie_lanes] < 0} {
+    puts "ERROR: \[SC200\] SC200_PCIE_LINK_WIDTH must be 1, 2 or 4 (got $pcie_lanes)"
+    exit 1
+}
+set pcie_link_speed "5.0_GT/s"   ;# Gen2 ONLY - 8.0_GT/s (Gen3) is forbidden by SC-200 REV 2.2
+# PG054 7-series 64-bit AXI4-Stream user clock: x1/x2 Gen2 -> 125 MHz, x4 Gen2 -> 250 MHz
+# (sc_pcie_axi_bridge's Gray-coded req/ack CDC is clock-ratio agnostic).
+set pcie_user_clk_mhz [expr {$pcie_lanes == 4 ? 250 : 125}]
 
 file mkdir $out_dir
 file mkdir $ip_dir
@@ -27,14 +46,14 @@ set_property target_language Verilog [current_project]
 #    Vendor: 0x10EE (Xilinx) / Device: 0x7024, Subvendor: 0xB066 (Boggs Systems)
 #    Gen2 x4, 64-bit AXI4-Stream @ 125 MHz, 4 KiB BAR0 MMIO, MSI Interrupts
 # ------------------------------------------------------------------------------
-puts "=== \[SC200\] Generating pcie_7x_0 Endpoint IP (Gen2 x4, BAR0 4KB, MSI) ==="
+puts "=== \[SC200\] Generating pcie_7x_0 Endpoint IP (Gen2 $pcie_link_speed x$pcie_lanes, 100 MHz HCSL REFCLK, BAR0 4KB, MSI) ==="
 create_ip -name pcie_7x -vendor xilinx.com -library ip -module_name pcie_7x_0 -dir $ip_dir
 
 set_property -dict [list \
-    CONFIG.Link_Speed                        {5.0_GT/s} \
-    CONFIG.Maximum_Link_Width                {X4} \
+    CONFIG.Link_Speed                        $pcie_link_speed \
+    CONFIG.Maximum_Link_Width                "X$pcie_lanes" \
     CONFIG.Interface_Width                   {64_bit} \
-    CONFIG.User_Clk_Freq                     {125} \
+    CONFIG.User_Clk_Freq                     $pcie_user_clk_mhz \
     CONFIG.Ref_Clk_Freq                      {100_MHz} \
     CONFIG.Vendor_ID                         {10EE} \
     CONFIG.Device_ID                         {7024} \
@@ -57,11 +76,17 @@ set_property -dict [list \
 generate_target {synthesis} [get_ips pcie_7x_0]
 synth_ip [get_ips pcie_7x_0]
 
+set ip_speed [get_property CONFIG.Link_Speed [get_ips pcie_7x_0]]
+if {$ip_speed ne "5.0_GT/s"} {
+    puts "ERROR: \[SC200\] pcie_7x_0 Link_Speed is $ip_speed - SC-200 REV 2.2 requires Gen2 5.0_GT/s"
+    exit 1
+}
+
 # ------------------------------------------------------------------------------
 # 2. Load SurgicalCore SystemVerilog RTL & Physical Constraints
 # ------------------------------------------------------------------------------
 puts "=== \[SC200\] Reading SurgicalCore SystemVerilog RTL & XDC ==="
-read_verilog -sv [list \
+set rtl_files [list \
     "$rtl_dir/sc_pkg.sv" \
     "$rtl_dir/sc_galvo_fifo.sv" \
     "$rtl_dir/sc_safety_saf01.sv" \
@@ -76,6 +101,15 @@ read_verilog -sv [list \
     "$rtl_dir/sc_pcie_axi_bridge.sv" \
     "$rtl_dir/sc_artix7_pcie_top.sv" \
 ]
+# Simulation-only models must never reach synthesis (DNA_PORT is the real primitive here:
+# neither SIMULATION nor SC200_PCIE_SIM is defined for synth_design).
+foreach f $rtl_files {
+    if {[string match "*sim_stub*" $f] || [string match "*/tb_*" $f]} {
+        puts "ERROR: \[SC200\] Simulation-only source in synthesis file list: $f"
+        exit 1
+    }
+}
+read_verilog -sv $rtl_files
 
 read_xdc $xdc_file
 
@@ -90,7 +124,7 @@ if {[info exists ::env(SC200_AES256_NKY_FILE)] && [file exists $::env(SC200_AES2
 # 3. Synthesis, Optimization, Placement, Physical Opt & Routing
 # ------------------------------------------------------------------------------
 puts "=== \[SC200\] Running Synthesis ($top_module) ==="
-synth_design -top $top_module -part $part_name -flatten_hierarchy rebuilt
+synth_design -top $top_module -part $part_name -flatten_hierarchy rebuilt -generic PCIE_LINK_WIDTH=$pcie_lanes
 write_checkpoint -force "$out_dir/post_synth.dcp"
 report_utilization -file "$out_dir/post_synth_utilization.rpt"
 

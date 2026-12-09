@@ -10,9 +10,14 @@
 #include "spatial_registration_engine.hpp"
 #include "svo_volume.hpp"
 
+#ifdef SURGICAL_CORE_HAS_VERILATOR
+#include "verilator_fpga_bus.hpp"
+#endif
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -394,7 +399,9 @@ struct ProcedureProfileRunner::Impl {
     HAL::SensorMultiplexerRing                               sensor_ring{};
     std::vector<std::shared_ptr<HAL::IVirtualSensorTwin>>    sensor_twins{};
     std::unique_ptr<HAL::MultimodalActuatorDriverBase>       actuator_driver{};
-    std::unique_ptr<HAL::VirtualFPGABus>                     fpga_bus{};
+    std::shared_ptr<HAL::IFPGABus>                           fpga_bus{};
+    bool                                                     fpga_bus_injected{false};
+    FpgaBackendPreference                                    fpga_backend_pref{FpgaBackendPreference::Auto};
     Safety::BlackBox524BRecorder                             blackbox{};
 
     std::unique_ptr<AI::ONNXInferenceEngine>                 onnx_engine{};
@@ -423,6 +430,7 @@ struct ProcedureProfileRunner::Impl {
     float    required_min_confidence{0.80f};
     float    max_allowed_force_n{0.0f};
     uint32_t pacer_cycles{5000U};
+    double   last_pacer_sync_ms{0.0};
     uint64_t rtl_clk_tick{0ULL};
     uint32_t loop_seq{0U};
 };
@@ -430,6 +438,71 @@ struct ProcedureProfileRunner::Impl {
 ProcedureProfileRunner::ProcedureProfileRunner()
     : impl_(std::make_unique<Impl>())
 {
+}
+
+ProcedureProfileRunner::ProcedureProfileRunner(std::shared_ptr<HAL::IFPGABus> fpga_bus)
+    : impl_(std::make_unique<Impl>())
+{
+    set_fpga_bus(std::move(fpga_bus));
+}
+
+ProcedureProfileRunner::ProcedureProfileRunner(FpgaBackendPreference backend)
+    : impl_(std::make_unique<Impl>())
+{
+    impl_->fpga_backend_pref = backend;
+}
+
+std::shared_ptr<HAL::IFPGABus> ProcedureProfileRunner::make_fpga_bus(FpgaBackendPreference backend) {
+    if (backend == FpgaBackendPreference::Auto) {
+        const char* env = std::getenv("SURGICAL_CORE_FPGA_BACKEND");
+        const std::string sel = (env != nullptr) ? std::string(env) : std::string();
+        if (sel == "virtual" || sel == "VIRTUAL") {
+            backend = FpgaBackendPreference::Virtual;
+        } else if (sel == "verilator" || sel == "VERILATOR") {
+            backend = FpgaBackendPreference::Verilator;
+        } else {
+            backend = verilator_rtl_available() ? FpgaBackendPreference::Verilator : FpgaBackendPreference::Virtual;
+        }
+    }
+#ifdef SURGICAL_CORE_HAS_VERILATOR
+    if (backend == FpgaBackendPreference::Verilator) {
+        // Cycle-accurate Artix-7 top: sc_artix7_pcie_top -> sc_pcie_axi_bridge -> sc_fpga_top (PCIe Gen2 TLPs)
+        return std::make_shared<HAL::VerilatorFPGABus>();
+    }
+#endif
+    // Use 250 ms scheduler-safe background watchdog window during synchronous host AI loops;
+    // exact hardware watchdog_timeout_ms (5-10 ms) is applied when testing WATCHDOG_TIMEOUT.
+    return std::make_shared<HAL::VirtualFPGABus>(250U);
+}
+
+void ProcedureProfileRunner::set_fpga_bus(std::shared_ptr<HAL::IFPGABus> fpga_bus) {
+    impl_->fpga_bus = std::move(fpga_bus);
+    impl_->fpga_bus_injected = (impl_->fpga_bus != nullptr);
+    is_armed_ = false;
+}
+
+std::shared_ptr<HAL::IFPGABus> ProcedureProfileRunner::fpga_bus() const noexcept {
+    return impl_->fpga_bus;
+}
+
+std::string ProcedureProfileRunner::fpga_backend_name() const {
+    return impl_->fpga_bus ? std::string(impl_->fpga_bus->backend_name()) : std::string("<unbound>");
+}
+
+uint64_t ProcedureProfileRunner::pacer_frame_period_ns() const noexcept {
+    return static_cast<uint64_t>(impl_->pacer_cycles) * 10ULL;   // 100 MHz sys_clk
+}
+
+void ProcedureProfileRunner::restore_physical_safety_loop() {
+    auto& fpga = *impl_->fpga_bus;
+    // Physical Zone-A loop nominal: 24V E-Stop closed, optical fiber intact, dead-man pedal held,
+    // shutter blade free, cardiac R-wave window open.
+    fpga.set_estop_loop_closed(true);
+    fpga.set_fiber_intact(true);
+    fpga.set_foot_pedal_pressed(true);
+    fpga.set_galvo_following_error(false);
+    fpga.set_simulated_shutter_stuck(false);
+    fpga.set_ecg_rwave_window_ok(true);
 }
 
 ProcedureProfileRunner::~ProcedureProfileRunner() {
@@ -984,9 +1057,16 @@ bool ProcedureProfileRunner::configure_and_arm(std::string& out_error) {
         return false;
     }
 
-    // Use 250 ms scheduler-safe background watchdog window during synchronous host AI loops;
-    // exact hardware watchdog_timeout_ms (5-10 ms) is applied when testing WATCHDOG_TIMEOUT.
-    impl_->fpga_bus = std::make_unique<HAL::VirtualFPGABus>(250U);
+    // Bind the FPGA BAR0 backend: injected bus is reused; otherwise a fresh default backend per arm
+    // (VerilatorFPGABus RTL when SURGICAL_CORE_HAS_VERILATOR, else VirtualFPGABus).
+    if (!impl_->fpga_bus_injected || !impl_->fpga_bus) {
+        impl_->fpga_bus = make_fpga_bus(impl_->fpga_backend_pref);
+        impl_->fpga_bus_injected = false;
+    }
+    if (!impl_->fpga_bus) {
+        out_error = "Failed to create FPGA BAR0 backend";
+        return false;
+    }
     impl_->pacer_cycles = (primary_phy.pacer_hz > 0U && 100'000'000U >= primary_phy.pacer_hz)
         ? (100'000'000U / primary_phy.pacer_hz)
         : 5000U;
@@ -1078,7 +1158,7 @@ bool ProcedureProfileRunner::configure_and_arm(std::string& out_error) {
     impl_->clearance_calc = std::make_unique<AI::MarginClearanceCalculator>(ai_cfg);
 
     if (!rearm_bar0_nominal()) {
-        out_error = "Failed to arm VirtualFPGABus BAR0 safety registers";
+        out_error = std::string("Failed to arm ") + impl_->fpga_bus->backend_name() + " BAR0 safety registers";
         return false;
     }
 
@@ -1102,9 +1182,11 @@ bool ProcedureProfileRunner::rearm_bar0_nominal() {
 
     auto& fpga = *impl_->fpga_bus;
     fpga.set_watchdog_timeout_ms(250U);
-    fpga.set_simulated_shutter_stuck(false);
-    fpga.set_ecg_rwave_window_ok(true);
-    fpga.write_reg32(HAL::FPGARegisters::REG_ESTOP_STATE, 1U);
+    restore_physical_safety_loop();
+
+    // Disarm and flush any stale frames before re-arming (no frame may survive a prior trip)
+    fpga.write_reg32(HAL::FPGARegisters::REG_SYSTEM_CONTROL, 0U);
+    fpga.write_reg32(HAL::FPGARegisters::REG_FIFO_CTRL, 0x1U);
 
     const uint32_t floor_um = profile_.fpga_bar0_safety.min_sdf_floor_um;
     const uint32_t safe_initial_sdf_um = std::max<uint32_t>(floor_um * 3U, 2000U);
@@ -1125,6 +1207,15 @@ bool ProcedureProfileRunner::rearm_bar0_nominal() {
 
     fpga.write_reg32(HAL::FPGARegisters::REG_MOTION_LIMIT_UM, profile_.fpga_bar0_safety.max_motion_um);
     fpga.write_reg32(HAL::FPGARegisters::REG_SAFETY_FLOOR_UM, floor_um);
+
+    // Pre-roll one safe slew frame (actuation gate closed, valid even parity) so the RTL pacer's
+    // real-time underrun check is never starved between arming and the first closed-loop frame.
+    {
+        const HAL::PackedActuatorFrame preroll =
+            impl_->actuator_driver->pack_setpoint(build_nominal_setpoint(impl_->loop_seq++, /*gate_open=*/false));
+        fpga.write_reg32(HAL::FPGARegisters::REG_FIFO_PUSH_LO, preroll.lo());
+        fpga.write_reg32(HAL::FPGARegisters::REG_FIFO_PUSH_HI, preroll.hi());
+    }
 
     // Arm BAR0 master control (Master Arm | Actuation Enable | ParityCheckEn), Shutter & Stage-1 Electronic Gate
     fpga.write_reg32(HAL::FPGARegisters::REG_SYSTEM_CONTROL, 0x0BU);
@@ -1393,10 +1484,21 @@ bool ProcedureProfileRunner::execute_single_closed_loop_tick(
 
     // 4. Multi-PHY 64-Bit Even-Parity Actuation Push into BAR0
     bool pushed = false;
+    double pacer_sync_ms = 0.0;
     if (fpga.get_interlock_status().is_cleared) {
         pushed = impl_->actuator_driver->push_to_fpga(fpga, sp);
+        if (pushed) {
+            // Lock-step with the hardware pacer: the frame is launched into its PHY before the next tick.
+            // On silicon the FIFO decouples host and pacer, so this hardware wait (simulated RTL clock
+            // cycles on VerilatorFPGABus) is reported separately and excluded from host loop latency.
+            const auto t_sync_start = std::chrono::steady_clock::now();
+            fpga.await_actuator_dispatch();
+            pacer_sync_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_sync_start).count();
+        }
         fpga.feed_watchdog(monotonic_now_ns());
     }
+    impl_->last_pacer_sync_ms = pacer_sync_ms;
 
     const uint8_t packed_seq = static_cast<uint8_t>(
         ((impl_->actuator_driver->frames_pushed() > 0ULL)
@@ -1425,9 +1527,9 @@ bool ProcedureProfileRunner::execute_single_closed_loop_tick(
     impl_->last_kinematics.last_packed_frame         = packed_frame;
 
     const auto t_loop_end = std::chrono::steady_clock::now();
-    out_loop_ms = std::chrono::duration<double, std::milli>(t_loop_end - t_loop_start).count();
-    const uint32_t loop_us = static_cast<uint32_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(t_loop_end - t_loop_start).count());
+    out_loop_ms = std::max(0.0,
+        std::chrono::duration<double, std::milli>(t_loop_end - t_loop_start).count() - pacer_sync_ms);
+    const uint32_t loop_us = static_cast<uint32_t>(out_loop_ms * 1000.0);
 
     // 5. Zero-PHI 64-Byte Hardware Flight Recorder Sample
     impl_->rtl_clk_tick += impl_->pacer_cycles;
@@ -1472,6 +1574,7 @@ SteadyStateBenchmarkMetrics ProcedureProfileRunner::run_steady_state_benchmark(u
     std::vector<double> loop_latencies_ms;
     loop_latencies_ms.reserve(frame_count);
     double onnx_sum_ms = 0.0;
+    double pacer_sync_sum_ms = 0.0;
     int32_t min_sdf_observed = 1'000'000;
 
     for (uint32_t i = 0; i < frame_count; ++i) {
@@ -1483,6 +1586,7 @@ SteadyStateBenchmarkMetrics ProcedureProfileRunner::run_steady_state_benchmark(u
         }
         loop_latencies_ms.push_back(loop_ms);
         onnx_sum_ms += onnx_ms;
+        pacer_sync_sum_ms += impl_->last_pacer_sync_ms;
         min_sdf_observed = std::min(min_sdf_observed, sdf_um);
     }
 
@@ -1498,6 +1602,7 @@ SteadyStateBenchmarkMetrics ProcedureProfileRunner::run_steady_state_benchmark(u
     metrics.min_loop_latency_ms = loop_latencies_ms.front();
     metrics.max_loop_latency_ms = loop_latencies_ms.back();
     metrics.mean_onnx_inference_ms = onnx_sum_ms / static_cast<double>(frame_count);
+    metrics.mean_hw_pacer_sync_ms = pacer_sync_sum_ms / static_cast<double>(frame_count);
     metrics.steady_state_min_sdf_um = min_sdf_observed;
     metrics.phy_frames_dispatched =
         impl_->fpga_bus->get_phy_frames_dispatched(primary_phy.phy_id) - dispatched_before;
@@ -1604,13 +1709,29 @@ HazardVerificationResult ProcedureProfileRunner::run_hazard_scenario(HazardScena
                 const uint32_t hw_timeout_ms =
                     std::max<uint32_t>(1U, profile_.fpga_bar0_safety.watchdog_timeout_ms);
                 fpga.set_watchdog_timeout_ms(hw_timeout_ms);
+
+                // The host pre-buffers a safe slew trajectory (actuation gate closed) covering the
+                // watchdog window + 6 ms margin into the 1024-deep hardware FIFO, then freezes its
+                // heartbeat: the 20 kHz stream keeps flowing, so only the SAF-01 heartbeat watchdog
+                // (not the real-time FIFO underrun check) may latch.
+                const uint32_t window_ms = std::max<uint32_t>(hw_timeout_ms, 10U) + 6U;
+                const uint32_t prebuffer_frames = std::clamp<uint32_t>(
+                    static_cast<uint32_t>((static_cast<uint64_t>(window_ms) * primary_phy.pacer_hz) / 1000ULL),
+                    1U, 1000U);
+                for (uint32_t f = 0; f < prebuffer_frames; ++f) {
+                    const HAL::PackedActuatorFrame slew =
+                        impl_->actuator_driver->pack_setpoint(build_nominal_setpoint(impl_->loop_seq++, false));
+                    fpga.write_reg32(HAL::FPGARegisters::REG_FIFO_PUSH_LO, slew.lo());
+                    fpga.write_reg32(HAL::FPGARegisters::REG_FIFO_PUSH_HI, slew.hi());
+                }
                 fpga.feed_watchdog(monotonic_now_ns());
 
                 for (uint32_t wait_ms = 0; wait_ms < hw_timeout_ms + 45U; ++wait_ms) {
                     if (!fpga.get_interlock_status().is_cleared) {
                         break;
                     }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    // 1 ms of hardware time (wall clock on VirtualFPGABus, 100k RTL cycles on Verilator)
+                    fpga.advance_hardware_time_ns(1'000'000ULL);
                 }
                 fpga.set_watchdog_timeout_ms(250U);
             } else if (primary_phy.phy_id == 1U) {
@@ -1618,7 +1739,8 @@ HazardVerificationResult ProcedureProfileRunner::run_hazard_scenario(HazardScena
                 res.iso14971_hazard_id = "ISO-14971-HAZ-US-HIFU-05-ESTOP-OPEN";
                 res.expected_cause = HAL::InterlockCause::E_STOP_BUTTON;
 
-                fpga.write_reg32(HAL::FPGARegisters::REG_ESTOP_STATE, 0U);
+                // Physically open the 24V E-Stop loop (RTL pin / virtual BAR0 mirror)
+                fpga.set_estop_loop_closed(false);
                 fpga.trip_interlock(HAL::InterlockCause::E_STOP_BUTTON);
                 // Confirm hardware prevents reset while E-Stop loop remains physically open
                 if (fpga.reset_interlock()) {
@@ -1629,6 +1751,7 @@ HazardVerificationResult ProcedureProfileRunner::run_hazard_scenario(HazardScena
                 res.iso14971_hazard_id = "ISO-14971-HAZ-FL-ROBO-05-FOOT-PEDAL";
                 res.expected_cause = HAL::InterlockCause::FOOT_PEDAL_RELEASE;
 
+                fpga.set_foot_pedal_pressed(false);
                 fpga.trip_interlock(HAL::InterlockCause::FOOT_PEDAL_RELEASE);
             } else {
                 // P4 (ivus_ecg_pulsed_field): Out-of-Window Cardiac ECG R-Wave HV Pulse -> ECG_WINDOW_VETO
@@ -1642,10 +1765,14 @@ HazardVerificationResult ProcedureProfileRunner::run_hazard_scenario(HazardScena
                 const auto snap = impl_->sensor_ring.get_fused_snapshot();
                 fpga.set_ecg_rwave_window_ok(snap.ecg_rwave_in_window);
                 (void)impl_->actuator_driver->push_to_fpga(fpga, active_sp);
+                fpga.await_actuator_dispatch();
             }
             break;
         }
     }
+
+    // Let the hardware pacer consume anything still queued (immediate on VirtualFPGABus)
+    fpga.await_actuator_dispatch();
 
     // Verify immediate hardware latch, <= 2 clock cutoff, and 0 post-trip actuation pulses
     const auto status_after_fault = fpga.get_interlock_status();
@@ -1657,6 +1784,8 @@ HazardVerificationResult ProcedureProfileRunner::run_hazard_scenario(HazardScena
     const HAL::PackedActuatorFrame raw_retry = impl_->actuator_driver->pack_setpoint(active_sp);
     fpga.write_reg32(HAL::FPGARegisters::REG_FIFO_PUSH_LO, raw_retry.lo());
     fpga.write_reg32(HAL::FPGARegisters::REG_FIFO_PUSH_HI, raw_retry.hi());
+    // Give the pacer two full frame periods to (not) launch anything post-trip
+    fpga.advance_hardware_time_ns(2ULL * pacer_frame_period_ns());
     const uint32_t dispatched_after_retry = fpga.get_phy_frames_dispatched(primary_phy.phy_id);
     res.post_trip_pulses = dispatched_after_retry - dispatched_at_trip;
 
@@ -1694,7 +1823,7 @@ HazardVerificationResult ProcedureProfileRunner::run_hazard_scenario(HazardScena
             cert_sha, cert_sig, impl_->blackbox.device_public_key_pem());
 
     // Restore E-Stop / fault states so subsequent scenarios can rearm cleanly
-    fpga.write_reg32(HAL::FPGARegisters::REG_ESTOP_STATE, 1U);
+    restore_physical_safety_loop();
     for (auto& twin : impl_->sensor_twins) {
         twin->clear_fault_injections();
     }

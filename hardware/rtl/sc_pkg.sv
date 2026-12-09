@@ -63,6 +63,13 @@ package sc_pkg;
     localparam logic [11:0] REG_ACTIVE_PHY_MASK        = 12'h084; // [5:0]: Enabled PHY mask, [30]: UnderrunCheckEn, [31]: ParityCheckEn
     localparam logic [11:0] REG_FAULT_CLK_DELTA        = 12'h088; // Latched clock-cycle delta from fault detection to gate cutoff
 
+    // SC-200 REV 2.2: 57-bit Xilinx 7-Series DNA_PORT silicon identity (read-only)
+    localparam logic [11:0] REG_SILICON_DNA_LO         = 12'h08C; // dna_val[31:0]
+    localparam logic [11:0] REG_SILICON_DNA_HI         = 12'h090; // [24:0]: dna_val[56:32], [30:25]: 0, [31]: dna_valid
+
+    // Deterministic simulation DNA (VERILATOR / SIMULATION / Icarus builds only)
+    localparam logic [56:0] SIM_SILICON_DNA_VAL        = 57'h1A2B3C4D5E6F789;
+
     localparam logic [31:0] DEFAULT_MIN_SDF_UM         = 32'd10000;
     localparam logic [31:0] DEFAULT_ACTIVE_PHY_MASK    = 32'h0000_003F;
 
@@ -148,3 +155,113 @@ package sc_pkg;
     } actuator_frame_t;
 
 endpackage : sc_pkg
+
+// =============================================================================
+// sc_dna_port_reader: 57-bit Xilinx 7-Series DNA_PORT readout FSM.
+// Lives in sc_pkg.sv so every RTL compile list (Vivado, Verilator, Icarus) picks
+// it up automatically.
+//   - VERILATOR / SIMULATION / __ICARUS__: returns SIM_SILICON_DNA_VAL a few
+//     cycles after reset (deterministic, never claims real silicon identity).
+//   - Synthesis: instantiates the real DNA_PORT primitive (UG470), clocked at
+//     clk/2 (DNA_PORT Fmax = 100 MHz), READ-load then 56 SHIFT pulses MSB-first.
+//     IRON-BIRD-VERIFY: compare BAR0 0x08C/0x090 with Vivado HW Manager DNA.
+// =============================================================================
+`ifdef VERILATOR
+    `define SC_DNA_SIM_MODEL
+`endif
+`ifdef SIMULATION
+    `define SC_DNA_SIM_MODEL
+`endif
+`ifdef __ICARUS__
+    `define SC_DNA_SIM_MODEL
+`endif
+
+/* verilator lint_off DECLFILENAME */
+module sc_dna_port_reader (
+    input  logic        clk,
+    input  logic        rst_n,
+    output logic [56:0] dna_val_o,
+    output logic        dna_valid_o
+);
+`ifdef SC_DNA_SIM_MODEL
+    logic [3:0] settle_cnt;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            settle_cnt  <= 4'd0;
+            dna_val_o   <= 57'd0;
+            dna_valid_o <= 1'b0;
+        end else if (settle_cnt != 4'd4) begin
+            settle_cnt <= settle_cnt + 4'd1;
+        end else begin
+            dna_val_o   <= sc_pkg::SIM_SILICON_DNA_VAL;
+            dna_valid_o <= 1'b1;
+        end
+    end
+`else
+    // DNA_PORT is clocked by a registered clk/2 enable phase.
+    logic       dna_clk;
+    logic       dna_read;
+    logic       dna_shift;
+    logic       dna_dout;
+    logic [5:0] bit_cnt;
+    logic [56:0] shreg;
+    typedef enum logic [1:0] { DNA_IDLE, DNA_LOAD, DNA_SHIFT, DNA_DONE } dna_state_t;
+    dna_state_t state;
+
+    DNA_PORT #(
+        .SIM_DNA_VALUE (57'h000000000000000)
+    ) u_dna_port (
+        .DOUT  (dna_dout),
+        .CLK   (dna_clk),
+        .DIN   (1'b0),
+        .READ  (dna_read),
+        .SHIFT (dna_shift)
+    );
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            dna_clk     <= 1'b0;
+            dna_read    <= 1'b0;
+            dna_shift   <= 1'b0;
+            bit_cnt     <= 6'd0;
+            shreg       <= 57'd0;
+            state       <= DNA_IDLE;
+            dna_val_o   <= 57'd0;
+            dna_valid_o <= 1'b0;
+        end else begin
+            dna_clk <= ~dna_clk;
+            // Update control/sample only on the falling phase of dna_clk (dna_clk == 1 -> 0)
+            if (dna_clk) begin
+                case (state)
+                    DNA_IDLE: begin
+                        dna_read <= 1'b1;
+                        state    <= DNA_LOAD;
+                    end
+                    DNA_LOAD: begin
+                        // READ was sampled on the last DNA_PORT rising edge: DOUT = dna[56]
+                        dna_read  <= 1'b0;
+                        dna_shift <= 1'b1;
+                        shreg     <= {shreg[55:0], dna_dout};
+                        bit_cnt   <= 6'd1;
+                        state     <= DNA_SHIFT;
+                    end
+                    DNA_SHIFT: begin
+                        shreg   <= {shreg[55:0], dna_dout};
+                        bit_cnt <= bit_cnt + 6'd1;
+                        if (bit_cnt == 6'd56) begin
+                            dna_shift <= 1'b0;
+                            state     <= DNA_DONE;
+                        end
+                    end
+                    DNA_DONE: begin
+                        dna_val_o   <= shreg;
+                        dna_valid_o <= 1'b1;
+                    end
+                    default: state <= DNA_IDLE;
+                endcase
+            end
+        end
+    end
+`endif
+endmodule : sc_dna_port_reader
+/* verilator lint_on DECLFILENAME */

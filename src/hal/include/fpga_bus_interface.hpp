@@ -1,12 +1,15 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace SurgicalCore::HAL {
 
-// AMD Zynq UltraScale+ Memory-Mapped PCIe BAR0 Register Offsets
+// SC-200 REV 2.2 Xilinx Artix-7 (Trenz TE0712-02, XC7A100T-2FGG484I) PCIe Gen2 (5.0 GT/s,
+// x1/x2/x4, 100 MHz HCSL REFCLK) Memory-Mapped BAR0 Register Offsets
 namespace FPGARegisters {
     inline constexpr uint32_t REG_FPGA_MAGIC_ID         = 0x0000; // Expected: 0x53434F52 ("SCOR")
     inline constexpr uint32_t REG_FIRMWARE_VERSION      = 0x0004; // e.g. 0x00010000 (v1.0.0)
@@ -45,6 +48,41 @@ namespace FPGARegisters {
     inline constexpr uint32_t REG_PACER_CYCLES          = 0x0080; // Programmable pacer clock cycles per FIFO pop (0 = 5000 [20 kHz])
     inline constexpr uint32_t REG_ACTIVE_PHY_MASK       = 0x0084; // [5:0]: Enabled PHYs, [30]: UnderrunCheckEn, [31]: ParityCheckEn
     inline constexpr uint32_t REG_FAULT_CLK_DELTA       = 0x0088; // Latched clock-cycle delta from fault detection to gate cutoff (<= 2)
+
+    // SC-200 REV 2.2: 57-bit Xilinx 7-Series DNA_PORT silicon identity (read-only)
+    inline constexpr uint32_t REG_SILICON_DNA_LO        = 0x008C; // dna_val[31:0]
+    inline constexpr uint32_t REG_SILICON_DNA_HI        = 0x0090; // [24:0]: dna_val[56:32], [30:25]: 0, [31]: dna_valid
+}
+
+/// Bit-exact decoding helpers for the 57-bit DNA_PORT registers (REG_SILICON_DNA_LO/HI).
+namespace SiliconDna {
+    inline constexpr uint32_t kHiValidBit  = 0x8000'0000U;
+    inline constexpr uint32_t kHiDnaMask   = 0x01FF'FFFFU;          // 25 bits: dna_val[56:32]
+    inline constexpr uint64_t kDna57Mask   = 0x01FF'FFFF'FFFF'FFFFULL;
+    /// Deterministic simulation DNA returned by RTL under VERILATOR/SIMULATION and by VirtualFPGABus.
+    inline constexpr uint64_t kSimulationDna57 = 0x1A2B3C4D5E6F789ULL;
+
+    [[nodiscard]] constexpr uint64_t decode(uint32_t lo, uint32_t hi) noexcept {
+        return (static_cast<uint64_t>(hi & kHiDnaMask) << 32) | static_cast<uint64_t>(lo);
+    }
+    [[nodiscard]] constexpr bool is_valid(uint32_t hi) noexcept { return (hi & kHiValidBit) != 0U; }
+    [[nodiscard]] constexpr uint32_t encode_lo(uint64_t dna57) noexcept {
+        return static_cast<uint32_t>(dna57 & 0xFFFF'FFFFULL);
+    }
+    [[nodiscard]] constexpr uint32_t encode_hi(uint64_t dna57, bool valid) noexcept {
+        return static_cast<uint32_t>((dna57 >> 32) & kHiDnaMask) | (valid ? kHiValidBit : 0U);
+    }
+    static_assert(encode_lo(kSimulationDna57) == 0xD5E6F789U, "DNA_LO bit-slice");
+    static_assert(encode_hi(kSimulationDna57, true) == 0x81A2B3C4U, "DNA_HI bit-slice");
+    static_assert(decode(0xD5E6F789U, 0x81A2B3C4U) == kSimulationDna57, "DNA round-trip");
+}
+
+/// SC-200 REV 2.2 PCIe link contract: Gen2 (5.0 GT/s) only, never Gen3 (8.0 GT/s).
+namespace PcieLinkContract {
+    inline constexpr float    kExpectedSpeedGts   = 5.0f;  // PCI_EXP_LNKSTA_CLS_5_0GB
+    inline constexpr float    kDegradedGen1Gts    = 2.5f;  // PCI_EXP_LNKSTA_CLS_2_5GB
+    inline constexpr uint32_t kDefaultLinkWidth   = 4U;    // PCIE_LINK_WIDTH default (x1/x2/x4 supported)
+    inline constexpr float    kRefclkMhz          = 100.0f; // HCSL
 }
 
 enum class AomGateState : uint32_t {
@@ -137,6 +175,52 @@ public:
         (void)flush_duration_s;
         (void)ulpa_flow_lpm;
         return true;
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // Backend-agnostic hardware-time & physical-pin hooks (VirtualFPGABus, VerilatorFPGABus,
+    // LinuxFPGABus). Defaults model a wall-clock physical device with no pin-injection access.
+    // ------------------------------------------------------------------------------------------
+
+    /// Human-readable backend identity (e.g. "VerilatorFPGABus").
+    [[nodiscard]] virtual const char* backend_name() const noexcept { return "IFPGABus"; }
+
+    /// Requests a hardware heartbeat watchdog window (backends with a synthesized fixed window ignore it).
+    virtual void set_watchdog_timeout_ms(uint32_t timeout_ms) { (void)timeout_ms; }
+
+    /// Number of 64-bit actuator frames actually launched into PHY `phy_id` by the hardware pacer.
+    [[nodiscard]] virtual uint32_t get_phy_frames_dispatched(uint8_t phy_id) const {
+        (void)phy_id;
+        return 0U;
+    }
+
+    /// Lets the hardware run for `duration_ns` of its own time base (wall clock for physical/virtual
+    /// devices, simulated clock cycles for cycle-accurate RTL backends).
+    virtual void advance_hardware_time_ns(uint64_t duration_ns) {
+        std::this_thread::sleep_for(std::chrono::nanoseconds(duration_ns));
+    }
+
+    /// Blocks until every committed BAR0 FIFO frame has been consumed by the hardware pacer
+    /// (or SAF-01 trips). Immediate-dispatch backends return at once.
+    virtual void await_actuator_dispatch() {}
+
+    /// Physical Zone-A safety loop pins (fault-pin injection on simulated backends; no-op on silicon).
+    virtual void set_estop_loop_closed(bool closed_ok) { (void)closed_ok; }
+    virtual void set_foot_pedal_pressed(bool pressed) { (void)pressed; }
+    virtual void set_fiber_intact(bool intact) { (void)intact; }
+    /// GLV-01 XY2-100 status channel following-error line (active-high galvo position fault).
+    virtual void set_galvo_following_error(bool fault) { (void)fault; }
+
+    /// Reads the 57-bit Xilinx DNA_PORT identity from BAR0 0x08C / 0x090.
+    [[nodiscard]] uint64_t read_silicon_dna(bool* out_valid = nullptr) {
+        const uint32_t lo = read_reg32(FPGARegisters::REG_SILICON_DNA_LO);
+        const uint32_t hi = read_reg32(FPGARegisters::REG_SILICON_DNA_HI);
+        // All-ones (PCIe master abort) or non-zero reserved bits [30:25] => invalid
+        const bool reserved_clear = (hi & 0x7E00'0000U) == 0U;
+        if (out_valid != nullptr) {
+            *out_valid = reserved_clear && SiliconDna::is_valid(hi);
+        }
+        return SiliconDna::decode(lo, hi);
     }
 };
 

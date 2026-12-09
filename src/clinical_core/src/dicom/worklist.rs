@@ -1,3 +1,6 @@
+use crate::dicom::dicomweb::DicomWebClient;
+use crate::tls13::TlsConfig;
+
 #[derive(Debug, Clone)]
 pub struct DicomPatientRecord {
     pub patient_id: String,
@@ -10,20 +13,8 @@ pub struct DicomPatientRecord {
     pub scheduled_stage: u32,
 }
 
-pub struct DicomWorklistClient {
-    pacs_url: String,
-}
-
-impl DicomWorklistClient {
-    pub fn new(pacs_url: &str) -> Self {
-        Self {
-            pacs_url: pacs_url.to_string(),
-        }
-    }
-
-    /// Fetches the scheduled surgical oncology worklist from PACS or returns standardized clinical records.
-    pub fn fetch_worklist(&self) -> Vec<DicomPatientRecord> {
-        // Standard high-fidelity clinical worklist cohort
+impl DicomPatientRecord {
+    pub fn mock_cohort() -> Vec<Self> {
         vec![
             DicomPatientRecord {
                 patient_id: "MRN_839201".to_string(),
@@ -66,5 +57,44 @@ impl DicomWorklistClient {
                 scheduled_stage: 1,
             },
         ]
+    }
+}
+
+pub struct DicomWorklistClient {
+    dicomweb: DicomWebClient,
+}
+
+impl DicomWorklistClient {
+    pub fn new(pacs_url: &str) -> Self {
+        Self {
+            dicomweb: DicomWebClient::new(pacs_url),
+        }
+    }
+
+    pub fn set_tls_config(&mut self, tls_config: TlsConfig) {
+        self.dicomweb.set_tls_config(tls_config);
+    }
+
+    pub fn set_bearer_token(&mut self, token: Option<String>) {
+        self.dicomweb.set_bearer_token(token);
+    }
+
+    /// Fetches the scheduled surgical oncology worklist via QIDO-RS (`https://` / `http://`)
+    /// or returns the deterministic mock cohort when configured with `mock://` or empty URL.
+    pub fn fetch_worklist_strict(&self) -> Result<Vec<DicomPatientRecord>, String> {
+        if self.dicomweb.is_mock() {
+            return Ok(DicomPatientRecord::mock_cohort());
+        }
+        match self.dicomweb.qido_workitems() {
+            Ok(records) => Ok(records),
+            Err(workitems_err) if workitems_err.contains("HTTP 404") => {
+                self.dicomweb.qido_studies()
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn fetch_worklist(&self) -> Vec<DicomPatientRecord> {
+        self.fetch_worklist_strict().unwrap_or_default()
     }
 }

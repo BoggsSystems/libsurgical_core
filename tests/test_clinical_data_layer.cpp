@@ -13,7 +13,7 @@ void test_clinical_repository_initialization() {
     std::filesystem::remove_all("test_spool.db_spool");
     std::filesystem::remove_all("crash_recovery_test_spool");
     {
-        ClinicalRepository repo("test_spool.db", "http://127.0.0.1:8042", "http://127.0.0.1:8080/fhir");
+        ClinicalRepository repo("test_spool.db", "mock://127.0.0.1:8042", "mock://127.0.0.1:8080/fhir");
         auto stats = repo.get_spool_stats();
         assert(stats.pending_count == 0);
         assert(stats.completed_count == 0);
@@ -24,7 +24,7 @@ void test_clinical_repository_initialization() {
 
 void test_modality_worklist_query() {
     std::cout << "[Test 2] DICOM Modality Worklist (MWL) Querying..." << std::endl;
-    ClinicalRepository repo("test_spool.db");
+    ClinicalRepository repo("test_spool.db", "mock://127.0.0.1:8042", "mock://127.0.0.1:8080/fhir");
     auto worklist = repo.fetch_worklist();
 
     assert(!worklist.empty());
@@ -48,7 +48,7 @@ void test_modality_worklist_query() {
 
 void test_transactional_outbox_export_speed() {
     std::cout << "[Test 3] Zero-Copy Volumetric Export & Transactional Outbox Latency..." << std::endl;
-    ClinicalRepository repo("test_spool.db");
+    ClinicalRepository repo("test_spool.db", "mock://127.0.0.1:8042", "mock://127.0.0.1:8080/fhir");
 
     // Simulate full 3D OCT Volumetric buffer (256 x 256 x 128 uint16 voxels = 16,777,216 bytes)
     const size_t volume_size = 256 * 256 * 128 * sizeof(uint16_t);
@@ -88,7 +88,7 @@ void test_transactional_outbox_export_speed() {
 
 void test_outbox_spool_draining() {
     std::cout << "[Test 4] Asynchronous Outbox Spool Draining & PACS/EHR Delivery..." << std::endl;
-    ClinicalRepository repo("test_spool.db");
+    ClinicalRepository repo("test_spool.db", "mock://127.0.0.1:8042", "mock://127.0.0.1:8080/fhir");
 
     // Add a job
     std::vector<uint8_t> dummy_voxels(1024, 0x11);
@@ -118,7 +118,7 @@ void test_outbox_spool_draining() {
 
 void test_circuit_breaker_resilience() {
     std::cout << "[Test 5] Circuit Breaker & Offline Partition Resilience..." << std::endl;
-    ClinicalRepository repo("test_spool.db");
+    ClinicalRepository repo("test_spool.db", "mock://127.0.0.1:8042", "mock://127.0.0.1:8080/fhir");
 
     // 1. Simulate hospital network failure (Trip Circuit Breaker to OPEN)
     repo.set_circuit_state(CircuitState::Open);
@@ -162,7 +162,7 @@ void test_circuit_breaker_resilience() {
 
 void test_dicom_part10_binary_and_fhir_verification() {
     std::cout << "[Test 6] DICOM Part 10 Explicit VR LE & Zero-Corruption 3D Reader/Writer..." << std::endl;
-    ClinicalRepository repo("test_spool.db");
+    ClinicalRepository repo("test_spool.db", "mock://127.0.0.1:8042", "mock://127.0.0.1:8080/fhir");
 
     const uint32_t dx = 64;
     const uint32_t dy = 48;
@@ -231,7 +231,7 @@ void test_persistent_spool_and_crash_recovery() {
     
     // 1. Enqueue job into repository instance #1
     {
-        ClinicalRepository repo1(db_name);
+        ClinicalRepository repo1(db_name, "mock://127.0.0.1:8042", "mock://127.0.0.1:8080/fhir");
         std::vector<uint8_t> test_voxels(2048, 0x99);
         StageExportRequest req{};
         req.patient_id = "MRN_CRASH_TEST";
@@ -249,7 +249,7 @@ void test_persistent_spool_and_crash_recovery() {
 
     // 2. Re-open repository instance #2 against same disk storage
     {
-        ClinicalRepository repo2(db_name);
+        ClinicalRepository repo2(db_name, "mock://127.0.0.1:8042", "mock://127.0.0.1:8080/fhir");
         auto stats = repo2.get_spool_stats();
         // Invariant: pending job must be restored from disk
         assert(stats.pending_count >= 1);
@@ -260,6 +260,36 @@ void test_persistent_spool_and_crash_recovery() {
         assert(repo2.get_spool_stats().pending_count == 0);
     }
     std::cout << "  -> PASSED: Persistent on-disk outbox and crash recovery verified." << std::endl;
+}
+
+void test_strict_network_error_propagation_via_ffi() {
+    std::cout << "[Test 8] Strict Error Propagation Across C-ABI for Unreachable HTTPS..." << std::endl;
+    std::filesystem::remove_all("test_strict_err_spool");
+    {
+        ClinicalRepository repo("test_strict_err", "https://127.0.0.1:1/dicomweb", "https://127.0.0.1:1/fhir");
+        auto wl = repo.fetch_worklist();
+        assert(wl.empty());
+
+        std::vector<uint8_t> voxels(128, 0x55);
+        StageExportRequest req{};
+        req.patient_id = "MRN_ERR_01";
+        req.surgeon_id = "DR_LIN";
+        req.stage_index = 1;
+        req.dim_x = 8;
+        req.dim_y = 8;
+        req.dim_z = 2;
+
+        std::string job_id;
+        assert(repo.export_stage(req, voxels.data(), voxels.size(), job_id));
+        size_t processed = repo.drain_spool();
+        assert(processed == 0);
+        auto stats = repo.get_spool_stats();
+        assert(stats.pending_count == 1);
+        assert(stats.completed_count == 0);
+        assert(stats.failed_count >= 1);
+    }
+    std::filesystem::remove_all("test_strict_err_spool");
+    std::cout << "  -> PASSED: Unreachable HTTPS endpoint did not swallow errors; job remained queued for retry." << std::endl;
 }
 
 int main() {
@@ -275,9 +305,10 @@ int main() {
         test_circuit_breaker_resilience();
         test_dicom_part10_binary_and_fhir_verification();
         test_persistent_spool_and_crash_recovery();
+        test_strict_network_error_propagation_via_ffi();
 
         std::cout << "============================================================" << std::endl;
-        std::cout << "  ALL 7 CLINICAL DATA LAYER TESTS PASSED (100% 4-STORE COMPLIANCE)" << std::endl;
+        std::cout << "  ALL 8 CLINICAL DATA LAYER TESTS PASSED (100% TLS 1.3 / MOCK COMPLIANCE)" << std::endl;
         std::cout << "============================================================" << std::endl;
         return 0;
     } catch (const std::exception& ex) {

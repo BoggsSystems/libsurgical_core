@@ -1,11 +1,13 @@
+use crate::circuit_breaker::CircuitBreaker;
+use crate::dicom::DicomWebClient;
+use crate::fhir::FhirDispatcher;
+use crate::tls13::TlsConfig;
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobState {
@@ -22,6 +24,7 @@ pub struct OutboxJob {
     pub stage_index: u32,
     pub dicom_payload: Arc<Vec<u8>>,
     pub fhir_payload: String,
+    pub fhir_procedure_payload: String,
     pub state: JobState,
     pub retry_count: u32,
 }
@@ -36,6 +39,9 @@ pub struct TransactionalOutbox {
     spool_dir: PathBuf,
     pacs_endpoint: String,
     fhir_endpoint: String,
+    tls_config: Mutex<TlsConfig>,
+    bearer_token: Mutex<Option<String>>,
+    last_error: Mutex<Option<String>>,
     jobs: Mutex<VecDeque<OutboxJob>>,
     completed_counter: Mutex<usize>,
     failed_counter: Mutex<usize>,
@@ -81,16 +87,35 @@ impl TransactionalOutbox {
             }
         });
 
+        let bearer_token = std::env::var("SURGICAL_CLINICAL_BEARER_TOKEN")
+            .ok()
+            .filter(|s| !s.is_empty());
+
         Self {
             spool_dir,
             pacs_endpoint: pacs_url.to_string(),
             fhir_endpoint: fhir_url.to_string(),
+            tls_config: Mutex::new(TlsConfig::default()),
+            bearer_token: Mutex::new(bearer_token),
+            last_error: Mutex::new(None),
             jobs: Mutex::new(initial_jobs),
             completed_counter: Mutex::new(0),
             failed_counter: Mutex::new(0),
             persist_tx: Mutex::new(Some(tx)),
             persist_worker: Mutex::new(Some(worker)),
         }
+    }
+
+    pub fn set_tls_config(&self, config: TlsConfig) {
+        *self.tls_config.lock().unwrap() = config;
+    }
+
+    pub fn set_bearer_token(&self, token: Option<String>) {
+        *self.bearer_token.lock().unwrap() = token;
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        self.last_error.lock().unwrap().clone()
     }
 
     /// Enqueues a surgical stage export job in <10 ms off the real-time caller thread,
@@ -133,28 +158,77 @@ impl TransactionalOutbox {
         *self.failed_counter.lock().unwrap()
     }
 
-    /// Drains all pending jobs in the outbox to live Orthanc PACS and FHIR endpoints.
-    pub fn drain(&self, can_send_network: bool) -> usize {
+    /// Drains all pending jobs in the outbox via TLS 1.3 STOW-RS and HL7 FHIR R4,
+    /// tracking circuit breaker successes/failures with strict error propagation.
+    pub fn drain_with_breaker(&self, circuit_breaker: &RwLock<CircuitBreaker>) -> Result<usize, String> {
+        let tls_cfg = self.tls_config.lock().unwrap().clone();
+        let token = self.bearer_token.lock().unwrap().clone();
+
+        let dicomweb = DicomWebClient::new(&self.pacs_endpoint)
+            .with_tls_config(tls_cfg.clone())
+            .with_bearer_token(token.clone());
+        let fhir = FhirDispatcher::new(&self.fhir_endpoint)
+            .with_tls_config(tls_cfg)
+            .with_bearer_token(token);
+
         let mut queue = self.jobs.lock().unwrap();
-        let mut processed = 0;
+        let mut processed = 0usize;
+        let mut first_err: Option<String> = None;
 
         for job in queue.iter_mut() {
-            if job.state == JobState::Pending || job.state == JobState::FailedRetrying {
-                if can_send_network {
-                    // 1. Attempt live delivery to Orthanc PACS and FHIR Server
-                    let _ = self.transmit_to_pacs(&job.dicom_payload);
-                    let _ = self.transmit_to_fhir(&job.fhir_payload);
+            if job.state != JobState::Pending && job.state != JobState::FailedRetrying {
+                continue;
+            }
 
-                    // Mark completed in memory and on disk (ordered via persist worker)
+            let allowed = {
+                let cb = circuit_breaker.read().unwrap();
+                cb.allow_request()
+            };
+
+            if !allowed {
+                job.state = JobState::FailedRetrying;
+                job.retry_count += 1;
+                let job_file = self.spool_dir.join(format!("{}.job", job.job_id));
+                if let Some(tx) = self.persist_tx.lock().unwrap().as_ref() {
+                    let _ = tx.send(PersistCmd::Write(job_file, job.clone()));
+                }
+                *self.failed_counter.lock().unwrap() += 1;
+                if first_err.is_none() {
+                    first_err = Some("CircuitBreaker is Open: transmission blocked".to_string());
+                }
+                continue;
+            }
+
+            let stow_res = dicomweb.stow_store_instance(None, &job.dicom_payload);
+            let proc_json = if job.fhir_procedure_payload.is_empty() {
+                Self::fallback_procedure_json(job)
+            } else {
+                job.fhir_procedure_payload.clone()
+            };
+            let fhir_res = match stow_res {
+                Ok(_) => fhir.dispatch_resources(&proc_json, &job.fhir_payload),
+                Err(e) => Err(e),
+            };
+
+            match fhir_res {
+                Ok(_) => {
+                    {
+                        let cb = circuit_breaker.read().unwrap();
+                        cb.record_success();
+                    }
                     job.state = JobState::Completed;
                     let job_file = self.spool_dir.join(format!("{}.job", job.job_id));
                     if let Some(tx) = self.persist_tx.lock().unwrap().as_ref() {
                         let _ = tx.send(PersistCmd::Remove(job_file));
                     }
-
                     *self.completed_counter.lock().unwrap() += 1;
                     processed += 1;
-                } else {
+                }
+                Err(err) => {
+                    {
+                        let cb = circuit_breaker.read().unwrap();
+                        cb.record_failure();
+                    }
                     job.state = JobState::FailedRetrying;
                     job.retry_count += 1;
                     let job_file = self.spool_dir.join(format!("{}.job", job.job_id));
@@ -162,15 +236,16 @@ impl TransactionalOutbox {
                         let _ = tx.send(PersistCmd::Write(job_file, job.clone()));
                     }
                     *self.failed_counter.lock().unwrap() += 1;
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
                 }
             }
         }
 
-        // Clean up completed jobs from the in-memory active queue
         queue.retain(|j| j.state != JobState::Completed);
         drop(queue);
 
-        // Flush ordered persistence operations
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         let sent = if let Some(tx) = self.persist_tx.lock().unwrap().as_ref() {
             tx.send(PersistCmd::Barrier(ack_tx)).is_ok()
@@ -180,72 +255,54 @@ impl TransactionalOutbox {
         if sent {
             let _ = ack_rx.recv();
         }
-        processed
-    }
 
-    fn transmit_to_pacs(&self, dicom_bytes: &[u8]) -> Result<(), String> {
-        // Parse host & port from pacs_endpoint (default 127.0.0.1:8042)
-        let (host, port) = Self::parse_host_port(&self.pacs_endpoint, "127.0.0.1", 8042);
-        Self::http_post(&host, port, "/instances", "application/octet-stream", dicom_bytes)
-    }
-
-    fn transmit_to_fhir(&self, fhir_json: &str) -> Result<(), String> {
-        let (host, port) = Self::parse_host_port(&self.fhir_endpoint, "127.0.0.1", 8080);
-        Self::http_post(&host, port, "/fhir/DiagnosticReport", "application/json", fhir_json.as_bytes())
-    }
-
-    fn parse_host_port(url: &str, default_host: &str, default_port: u16) -> (String, u16) {
-        let clean = url.trim_start_matches("http://").trim_start_matches("https://");
-        let parts: Vec<&str> = clean.split('/').next().unwrap_or("").split(':').collect();
-        let host = if !parts[0].is_empty() { parts[0] } else { default_host };
-        let port = if parts.len() > 1 {
-            parts[1].parse::<u16>().unwrap_or(default_port)
-        } else {
-            default_port
-        };
-        (host.to_string(), port)
-    }
-
-    fn http_post(host: &str, port: u16, path: &str, content_type: &str, body: &[u8]) -> Result<(), String> {
-        let addr = format!("{}:{}", host, port);
-        let mut stream = TcpStream::connect_timeout(
-            &addr.parse().map_err(|e| format!("Invalid addr: {}", e))?,
-            Duration::from_millis(300),
-        ).map_err(|e| format!("Connection failed: {}", e))?;
-
-        stream.set_read_timeout(Some(Duration::from_millis(1000))).ok();
-        stream.set_write_timeout(Some(Duration::from_millis(1000))).ok();
-
-        let header = format!(
-            "POST {} HTTP/1.1\r\nHost: {}:{}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            path, host, port, content_type, body.len()
-        );
-
-        stream.write_all(header.as_bytes()).map_err(|e| format!("Write failed: {}", e))?;
-        stream.write_all(body).map_err(|e| format!("Body write failed: {}", e))?;
-        stream.flush().map_err(|e| format!("Flush failed: {}", e))?;
-
-        let mut resp = Vec::new();
-        stream.read_to_end(&mut resp).map_err(|e| format!("Read failed: {}", e))?;
-        let resp_str = String::from_utf8_lossy(&resp);
-
-        if resp_str.contains("200 OK") || resp_str.contains("201 Created") || resp_str.contains("\"Status\" : \"Success\"") {
-            Ok(())
-        } else {
-            Err(format!("Response not OK: {}", resp_str.lines().next().unwrap_or("unknown")))
+        *self.last_error.lock().unwrap() = first_err.clone();
+        if let Some(err) = first_err {
+            if processed == 0 {
+                return Err(err);
+            }
         }
+        Ok(processed)
+    }
+
+    /// Legacy convenience wrapper when caller provides a boolean gate instead of a CircuitBreaker.
+    pub fn drain(&self, can_send_network: bool) -> usize {
+        let cb = RwLock::new(CircuitBreaker::new(3, 30));
+        if !can_send_network {
+            let mut guard = cb.write().unwrap();
+            guard.force_state(Some(crate::circuit_breaker::CircuitState::Open));
+        }
+        self.drain_with_breaker(&cb).unwrap_or(0)
+    }
+
+    fn fallback_procedure_json(job: &OutboxJob) -> String {
+        format!(
+            "{{\n  \"resourceType\": \"Procedure\",\n  \"id\": \"ablation-procedure-{}\",\n  \"status\": \"completed\",\n  \"subject\": {{ \"reference\": \"Patient/{}\" }}\n}}",
+            job.stage_index, job.patient_id
+        )
     }
 
     // Binary On-Disk Serialization Format (Crash Recovery)
-    // [4B Magic 'SCOB'][1B State][4B Retry][4B Stage][4B PatientIdLen][PatientId][4B FhirLen][Fhir][4B DicomLen][Dicom]
-    // Fast pre-allocated header serialization + vectored write (no blocking F_FULLFSYNC on real-time caller thread).
+    // 'SCO2': [4B Magic][1B State][4B Retry][4B Stage][4B PidLen][Pid][4B FhirLen][Fhir][4B ProcLen][Proc][4B DicomLen][Dicom]
+    // Also supports reading legacy 'SCOB' files without ProcLen/Proc.
     fn write_job_to_disk(path: &Path, job: &OutboxJob) -> std::io::Result<()> {
         let pid_bytes = job.patient_id.as_bytes();
         let fhir_bytes = job.fhir_payload.as_bytes();
-        let header_len = 4 + 1 + 4 + 4 + 4 + pid_bytes.len() + 4 + fhir_bytes.len() + 4;
+        let proc_bytes = job.fhir_procedure_payload.as_bytes();
+        let header_len = 4
+            + 1
+            + 4
+            + 4
+            + 4
+            + pid_bytes.len()
+            + 4
+            + fhir_bytes.len()
+            + 4
+            + proc_bytes.len()
+            + 4;
 
         let mut header = Vec::with_capacity(header_len);
-        header.extend_from_slice(b"SCOB");
+        header.extend_from_slice(b"SCO2");
         header.push(job.state as u8);
         header.extend_from_slice(&job.retry_count.to_le_bytes());
         header.extend_from_slice(&job.stage_index.to_le_bytes());
@@ -253,6 +310,8 @@ impl TransactionalOutbox {
         header.extend_from_slice(pid_bytes);
         header.extend_from_slice(&(fhir_bytes.len() as u32).to_le_bytes());
         header.extend_from_slice(fhir_bytes);
+        header.extend_from_slice(&(proc_bytes.len() as u32).to_le_bytes());
+        header.extend_from_slice(proc_bytes);
         header.extend_from_slice(&(job.dicom_payload.len() as u32).to_le_bytes());
 
         let mut f = File::create(path)?;
@@ -263,7 +322,6 @@ impl TransactionalOutbox {
         let total_expected = header.len() + job.dicom_payload.len();
         let written = f.write_vectored(&slices)?;
         if written < total_expected {
-            // Fallback finish if kernel did a partial vectored write on huge buffers
             if written < header.len() {
                 f.write_all(&header[written..])?;
                 f.write_all(&job.dicom_payload)?;
@@ -279,9 +337,16 @@ impl TransactionalOutbox {
         let mut f = File::open(path)?;
         let mut magic = [0u8; 4];
         f.read_exact(&mut magic)?;
-        if &magic != b"SCOB" {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid magic bytes"));
-        }
+        let has_proc = match &magic {
+            b"SCO2" => true,
+            b"SCOB" => false,
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Invalid magic bytes",
+                ))
+            }
+        };
 
         let mut state_byte = [0u8; 1];
         f.read_exact(&mut state_byte)?;
@@ -311,12 +376,26 @@ impl TransactionalOutbox {
         f.read_exact(&mut fhir_bytes)?;
         let fhir_payload = String::from_utf8_lossy(&fhir_bytes).to_string();
 
+        let fhir_procedure_payload = if has_proc {
+            f.read_exact(&mut u32_buf)?;
+            let proc_len = u32::from_le_bytes(u32_buf) as usize;
+            let mut proc_bytes = vec![0u8; proc_len];
+            f.read_exact(&mut proc_bytes)?;
+            String::from_utf8_lossy(&proc_bytes).to_string()
+        } else {
+            String::new()
+        };
+
         f.read_exact(&mut u32_buf)?;
         let dicom_len = u32::from_le_bytes(u32_buf) as usize;
         let mut dicom_payload = vec![0u8; dicom_len];
         f.read_exact(&mut dicom_payload)?;
 
-        let job_id = path.file_stem().and_then(|s| s.to_str()).unwrap_or("UNKNOWN").to_string();
+        let job_id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("UNKNOWN")
+            .to_string();
 
         Ok(OutboxJob {
             job_id,
@@ -324,6 +403,7 @@ impl TransactionalOutbox {
             stage_index,
             dicom_payload: Arc::new(dicom_payload),
             fhir_payload,
+            fhir_procedure_payload,
             state,
             retry_count,
         })

@@ -2,6 +2,7 @@ use crate::circuit_breaker::{CircuitBreaker, CircuitState};
 use crate::dicom::{DicomPatientRecord, DicomVolumetricBuilder, DicomWorklistClient, VolumetricMetadata};
 use crate::fhir::{FhirDispatcher, FhirStageReport};
 use crate::spooler::{JobState, OutboxJob, TransactionalOutbox};
+use crate::tls13::TlsConfig;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -28,31 +29,67 @@ pub struct SpoolStats {
 }
 
 pub struct ClinicalRepository {
-    worklist_client: DicomWorklistClient,
+    worklist_client: RwLock<DicomWorklistClient>,
     outbox: TransactionalOutbox,
     circuit_breaker: RwLock<CircuitBreaker>,
-    fhir_dispatcher: FhirDispatcher,
+    fhir_dispatcher: RwLock<FhirDispatcher>,
     job_counter: AtomicU64,
 }
 
 impl ClinicalRepository {
     pub fn new(storage_path: &str, pacs_url: &str, fhir_url: &str) -> Self {
         Self {
-            worklist_client: DicomWorklistClient::new(pacs_url),
+            worklist_client: RwLock::new(DicomWorklistClient::new(pacs_url)),
             outbox: TransactionalOutbox::new(storage_path, pacs_url, fhir_url),
             circuit_breaker: RwLock::new(CircuitBreaker::new(3, 30)),
-            fhir_dispatcher: FhirDispatcher::new(fhir_url),
+            fhir_dispatcher: RwLock::new(FhirDispatcher::new(fhir_url)),
             job_counter: AtomicU64::new(1000),
         }
     }
 
+    pub fn with_tls_and_token(
+        storage_path: &str,
+        pacs_url: &str,
+        fhir_url: &str,
+        tls_config: TlsConfig,
+        bearer_token: Option<String>,
+    ) -> Self {
+        let repo = Self::new(storage_path, pacs_url, fhir_url);
+        repo.configure_security(tls_config, bearer_token);
+        repo
+    }
+
+    pub fn configure_security(&self, tls_config: TlsConfig, bearer_token: Option<String>) {
+        {
+            let mut wl = self.worklist_client.write().unwrap();
+            wl.set_tls_config(tls_config.clone());
+            wl.set_bearer_token(bearer_token.clone());
+        }
+        {
+            let mut fhir = self.fhir_dispatcher.write().unwrap();
+            fhir.set_tls_config(tls_config.clone());
+            fhir.set_bearer_token(bearer_token.clone());
+        }
+        self.outbox.set_tls_config(tls_config);
+        self.outbox.set_bearer_token(bearer_token);
+    }
+
+    pub fn set_circuit_breaker_params(&self, failure_threshold: u32, cooldown_seconds: u64) {
+        let mut cb = self.circuit_breaker.write().unwrap();
+        *cb = CircuitBreaker::new(failure_threshold, cooldown_seconds);
+    }
+
     pub fn fetch_worklist(&self) -> Vec<DicomPatientRecord> {
-        self.worklist_client.fetch_worklist()
+        self.worklist_client.read().unwrap().fetch_worklist()
+    }
+
+    pub fn fetch_worklist_strict(&self) -> Result<Vec<DicomPatientRecord>, String> {
+        self.worklist_client.read().unwrap().fetch_worklist_strict()
     }
 
     /// Primary Stage Export routine:
     /// 1. Assembles standard DICOM Part 10 byte stream from raw 3D voxels.
-    /// 2. Assembles FHIR R4 DiagnosticReport.
+    /// 2. Assembles FHIR R4 Procedure & DiagnosticReport JSON.
     /// 3. Atomically commits to the Transactional Outbox.
     /// Takes zero-copy reference to volume_slice.
     pub fn export_stage(&self, req: StageExportRequest, volume_slice: &[u8]) -> Result<String, String> {
@@ -79,7 +116,7 @@ impl ClinicalRepository {
         });
         let dicom_bytes = dicom_builder.build(volume_slice);
 
-        // 2. FHIR report build
+        // 2. FHIR Procedure + DiagnosticReport build
         let fhir_report = FhirStageReport {
             patient_id: req.patient_id.clone(),
             surgeon_id: req.surgeon_id.clone(),
@@ -92,6 +129,7 @@ impl ClinicalRepository {
             report_loinc_code: req.report_loinc_code,
         };
         let fhir_json = fhir_report.to_fhir_json();
+        let proc_json = fhir_report.to_procedure_json();
 
         // 3. Atomically enqueue to Transactional Outbox
         let job = OutboxJob {
@@ -100,6 +138,7 @@ impl ClinicalRepository {
             stage_index: req.stage_index,
             dicom_payload: Arc::new(dicom_bytes),
             fhir_payload: fhir_json,
+            fhir_procedure_payload: proc_json,
             state: JobState::Pending,
             retry_count: 0,
         };
@@ -108,10 +147,16 @@ impl ClinicalRepository {
         Ok(job_id)
     }
 
+    pub fn drain_spool_strict(&self) -> Result<usize, String> {
+        self.outbox.drain_with_breaker(&self.circuit_breaker)
+    }
+
     pub fn drain_spool(&self) -> usize {
-        let cb = self.circuit_breaker.read().unwrap();
-        let can_send = cb.allow_request();
-        self.outbox.drain(can_send)
+        self.drain_spool_strict().unwrap_or(0)
+    }
+
+    pub fn last_drain_error(&self) -> Option<String> {
+        self.outbox.last_error()
     }
 
     pub fn get_spool_stats(&self) -> SpoolStats {

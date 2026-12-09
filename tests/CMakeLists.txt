@@ -307,10 +307,5 @@ if(IVERILOG_BIN AND VVP_BIN)
 endif()
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests_cockpit_gpu.cmake)
-
-
-
-
-
-
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests_clinical_io.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests_rtl_verilator.cmake)

@@ -24,7 +24,7 @@ class VulkanRenderer : public IRenderer {
 public:
     VulkanRenderer();
     explicit VulkanRenderer(std::shared_ptr<IAsyncTimelineSynchronizer> synchronizer);
-    ~VulkanRenderer() override = default;
+    ~VulkanRenderer() override;
 
     void set_camera(const Camera3D& camera) override;
     void set_slice_plane(const SlicePlane& plane) override;
@@ -48,6 +48,9 @@ public:
     [[nodiscard]] Vulkan::VulkanDeviceInfo get_device_info() const noexcept;
     [[nodiscard]] bool is_native_vulkan_linked() const noexcept { return device_info_.is_native_vulkan_linked; }
     [[nodiscard]] bool is_hardware_gpu() const noexcept { return device_info_.is_hardware_gpu; }
+    [[nodiscard]] bool is_vulkan_compute_ready() const noexcept;
+    [[nodiscard]] uint64_t vulkan_dispatch_count() const noexcept;
+    [[nodiscard]] uint64_t vulkan_marching_cubes_dispatch_count() const noexcept;
     [[nodiscard]] Vulkan::VulkanWorkgroupDispatch calculate_dispatch_dimensions() const noexcept;
     void set_backend_mode(Vulkan::ComputeBackendMode mode) noexcept;
 
@@ -64,15 +67,26 @@ public:
         float min_sdf_um,
         bool armed = false,
         float time_phase = 0.0f) noexcept;
+    void set_sdf_warn_band_um(float warn_band_um) noexcept;
     void set_modality_palette(uint32_t palette_index) noexcept;
     void clear_modality_palette() noexcept;
+
+    [[nodiscard]] float safety_floor_um() const noexcept { return safety_floor_um_; }
+    [[nodiscard]] float min_sdf_um() const noexcept { return min_sdf_um_; }
+    [[nodiscard]] float sdf_warn_band_um() const noexcept { return warn_band_um_; }
+    [[nodiscard]] uint32_t modality_palette() const noexcept { return modality_palette_; }
+    [[nodiscard]] bool has_sdf_volume() const noexcept { return has_sdf_volume_; }
 
     // Marching Cubes Live Iso-Surface Generation & Binding
     bool extract_and_bind_marching_cubes_surface(float iso_threshold = 25.0f, float tumor_threshold = 50.0f);
     [[nodiscard]] const SurgicalCore::AI::MarginMesh& get_extracted_surface_mesh() const noexcept;
 
 private:
+    struct VulkanContext;
+
     void initialize_device();
+    bool initialize_vulkan_backend();
+    void shutdown_vulkan_backend() noexcept;
     void render_margin_overlay(Framebuffer& target, float half_w, float half_h,
                                const Vec3f& forward, const Vec3f& right, const Vec3f& up);
 
@@ -89,9 +103,12 @@ private:
 #if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
     std::unique_ptr<Metal::MetalGpuRaymarcher> metal_raymarcher_;
 #endif
+    std::unique_ptr<VulkanContext> vk_;
+
     bool     has_sdf_volume_{false};
     float    safety_floor_um_{500.0f};
     float    min_sdf_um_{1000.0f};
+    float    warn_band_um_{300.0f};
     bool     armed_state_{false};
     float    time_phase_{0.0f};
     uint32_t modality_palette_{0};

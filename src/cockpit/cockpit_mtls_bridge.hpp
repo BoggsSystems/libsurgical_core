@@ -16,6 +16,7 @@
 #include <string>
 
 #include "appliance_mtls_daemon.hpp"
+#include "appliance_mtls_server.hpp"
 #include "core/iec62304_state_machine.hpp"
 #include "fpga_bus_interface.hpp"
 #include "mpr_slice_image_provider.hpp"
@@ -154,6 +155,10 @@ public:
         return hot_switches_.load(std::memory_order_acquire);
     }
 
+    void set_workflow_service(std::shared_ptr<ISurgicalWorkflowService> workflow_service) {
+        workflow_service_ = std::move(workflow_service);
+    }
+
 private:
     void apply_state_on_gui_thread(const SurgicalCore::ApplianceDaemon::LiveApplianceState& st) {
         workflow_vm_.ensureLiveSessionReadyForRemoteCockpit();
@@ -212,12 +217,18 @@ private:
             watchdog_->configure_limits(lim);
         }
 
+        const WorkstationProfileReloadState decoded = ApplianceMtlsServer::decode_reload_state(st);
+        if (workflow_service_) {
+            workflow_service_->apply_workstation_profile_reload(decoded);
+        }
+
         if (mpr_provider_) {
             if (!st.profile_id.empty()) {
                 mpr_provider_->setActiveProfile(st.profile_id);
             }
             if (st.safety_floor_um > 0U) {
                 mpr_provider_->setSafetyFloorUm(static_cast<float>(st.safety_floor_um));
+                mpr_provider_->setSdfWarnBandUm(decoded.warning_band_um);
             }
             mpr_provider_->setArmedState(st.armed);
             mpr_provider_->setSafetyFloorBreached(st.saf01_latched);
@@ -295,6 +306,7 @@ private:
     QmlWorkflowViewModel& workflow_vm_;
     QmlSafetyViewModel& safety_vm_;
     MprSliceImageProvider* mpr_provider_{nullptr};
+    std::shared_ptr<ISurgicalWorkflowService> workflow_service_;
     std::shared_ptr<SurgicalCore::Safety::IIEC62304StateMachine> state_machine_;
     std::shared_ptr<SurgicalCore::HAL::IFPGABus> fpga_bus_;
     std::shared_ptr<SurgicalCore::Safety::IMotionWatchdog> watchdog_;

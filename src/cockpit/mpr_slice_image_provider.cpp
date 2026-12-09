@@ -154,6 +154,7 @@ MprSliceImageProvider::MprSliceImageProvider(const std::string& initial_profile)
 #if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
       metal_gpu_(std::make_unique<SurgicalCore::Renderer::Metal::MetalGpuRaymarcher>()),
 #endif
+      vulkan_renderer_(std::make_shared<SurgicalCore::Renderer::VulkanRenderer>()),
       clearance_calc_(std::make_unique<SurgicalCore::AI::MarginClearanceCalculator>()),
       onnx_xyz_probs_(static_cast<size_t>(kVolumeDim) * kVolumeDim * kVolumeDim, 0.0f) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -200,11 +201,14 @@ void MprSliceImageProvider::setProjectionAngles(float rot_x_deg, float rot_y_deg
 void MprSliceImageProvider::setSafetyFloorBreached(bool breached) {
     std::lock_guard<std::mutex> lock(mutex_);
     safety_floor_breached_ = breached;
+    syncVulkanRendererLocked();
 }
 
 void MprSliceImageProvider::setSafetyFloorUm(float safety_floor_um) {
     std::lock_guard<std::mutex> lock(mutex_);
     safety_floor_um_ = std::clamp(safety_floor_um, 50.0f, 3200.0f);
+    sdf_warn_band_um_ = std::clamp(safety_floor_um_ * 0.5f, 150.0f, 600.0f);
+    syncVulkanRendererLocked();
 }
 
 float MprSliceImageProvider::safetyFloorUm() const noexcept {
@@ -212,9 +216,21 @@ float MprSliceImageProvider::safetyFloorUm() const noexcept {
     return safety_floor_um_;
 }
 
+void MprSliceImageProvider::setSdfWarnBandUm(float warn_band_um) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    sdf_warn_band_um_ = std::clamp(warn_band_um, 50.0f, 1500.0f);
+    syncVulkanRendererLocked();
+}
+
+float MprSliceImageProvider::sdfWarnBandUm() const noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return sdf_warn_band_um_;
+}
+
 void MprSliceImageProvider::setArmedState(bool armed) {
     std::lock_guard<std::mutex> lock(mutex_);
     armed_state_ = armed;
+    syncVulkanRendererLocked();
 }
 
 bool MprSliceImageProvider::isArmedState() const noexcept {
@@ -229,6 +245,10 @@ void MprSliceImageProvider::setDefaultViewportResolution(uint32_t width, uint32_
 }
 
 std::string MprSliceImageProvider::gpu_device_name() const {
+    if (vulkan_renderer_ && vulkan_renderer_->is_native_vulkan_linked() &&
+        vulkan_renderer_->is_hardware_gpu()) {
+        return vulkan_renderer_->get_device_info().device_name;
+    }
 #if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
     if (metal_gpu_ && metal_gpu_->is_available()) {
         return metal_gpu_->formatted_backend_label();
@@ -238,6 +258,9 @@ std::string MprSliceImageProvider::gpu_device_name() const {
 }
 
 bool MprSliceImageProvider::is_hardware_gpu_active() const noexcept {
+    if (vulkan_renderer_ && vulkan_renderer_->is_hardware_gpu()) {
+        return true;
+    }
 #if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
     return metal_gpu_ && metal_gpu_->is_available();
 #else
@@ -628,6 +651,28 @@ void MprSliceImageProvider::rebuildSdfFieldLocked() {
         computed_min_sdf_um_ = 2200.0f;
     }
     ++gpu_sdf_generation_;
+    syncVulkanRendererLocked();
+}
+
+void MprSliceImageProvider::syncVulkanRendererLocked() {
+    if (!vulkan_renderer_) {
+        return;
+    }
+    vulkan_renderer_->bind_volume(volume_);
+    vulkan_renderer_->bind_sdf_volume(
+        sdf_um_xyz_.data(), kVolumeDim, kVolumeDim, kVolumeDim, gpu_sdf_generation_);
+    vulkan_renderer_->set_modality_palette(modality_palette_);
+    vulkan_renderer_->set_sdf_warn_band_um(sdf_warn_band_um_);
+    const float phase_t =
+        static_cast<float>(stream_frame_index_.load(std::memory_order_relaxed)) * 0.28f;
+    const float eff_min_sdf = safety_floor_breached_
+        ? std::min(computed_min_sdf_um_, safety_floor_um_ * 0.60f)
+        : std::max(computed_min_sdf_um_, safety_floor_um_ + 250.0f);
+    vulkan_renderer_->set_sdf_shell_params(
+        safety_floor_um_,
+        eff_min_sdf,
+        armed_state_,
+        phase_t);
 }
 
 bool MprSliceImageProvider::runOnnxSegmentationLocked() {
@@ -1034,6 +1079,66 @@ QImage MprSliceImageProvider::requestImage(
                 rendered_frames_.fetch_add(1, std::memory_order_relaxed);
                 return gpu_img;
             }
+        }
+    }
+#endif
+
+#if defined(SURGICAL_CORE_NATIVE_VULKAN_LINKED)
+    if (view_key == "projection" && vulkan_renderer_ && vulkan_renderer_->is_vulkan_compute_ready()) {
+        syncVulkanRendererLocked();
+        SurgicalCore::Renderer::RenderConfig vk_cfg{};
+        vk_cfg.width = static_cast<uint32_t>(out_w);
+        vk_cfg.height = static_cast<uint32_t>(out_h);
+        vk_cfg.ray_step_size_um = 8.5f;
+        vk_cfg.max_steps_per_ray = 160U;
+        vk_cfg.early_termination_alpha = 0.97f;
+        vk_cfg.color_mode = color_mode_;
+        vk_cfg.enable_ai_margin_overlay = true;
+        vk_cfg.background_color = SurgicalCore::Renderer::ColorRGBA8{8, 15, 30, 255};
+
+        SurgicalCore::Renderer::Camera3D vk_cam{};
+        const float rx_rad = rx_deg * (kPi / 180.0f);
+        const float ry_rad = ry_deg * (kPi / 180.0f);
+        const float orbit_r = 1650.0f;
+        const float cos_x = std::cos(rx_rad);
+        vk_cam.target = {kCubeHalfUm, kCubeHalfUm, kCubeHalfUm};
+        vk_cam.eye = {
+            kCubeHalfUm + orbit_r * cos_x * std::sin(ry_rad),
+            kCubeHalfUm - orbit_r * std::sin(rx_rad),
+            kCubeHalfUm - orbit_r * cos_x * std::cos(ry_rad)
+        };
+        vk_cam.up = {0.0f, -1.0f, 0.0f};
+        vk_cam.fov_y_degrees = 42.0f;
+
+        SurgicalCore::Renderer::SlicePlane vk_plane{};
+        vk_plane.enabled = false;
+        vk_plane.render_cross_section_only = false;
+
+        vulkan_renderer_->set_config(vk_cfg);
+        vulkan_renderer_->set_camera(vk_cam);
+        vulkan_renderer_->set_slice_plane(vk_plane);
+        const float phase_t =
+            static_cast<float>(stream_frame_index_.load(std::memory_order_relaxed)) * 0.28f;
+        const float eff_min_sdf = alert_active
+            ? std::min(computed_min_sdf_um_, active_floor_um * 0.60f)
+            : std::max(computed_min_sdf_um_, active_floor_um + 250.0f);
+        vulkan_renderer_->set_sdf_shell_params(active_floor_um, eff_min_sdf, armed_state_, phase_t);
+
+        SurgicalCore::Renderer::Framebuffer vk_fb(vk_cfg.width, vk_cfg.height);
+        if (vulkan_renderer_->render_frame(vk_fb)) {
+            QImage vk_img(out_w, out_h, QImage::Format_RGBA8888);
+            for (int y = 0; y < out_h; ++y) {
+                std::memcpy(
+                    vk_img.scanLine(y),
+                    vk_fb.data() + static_cast<size_t>(y) * static_cast<size_t>(out_w),
+                    static_cast<size_t>(out_w) * sizeof(SurgicalCore::Renderer::ColorRGBA8));
+            }
+            overlayProjectionHudLocked(vk_img, rx_deg, ry_deg, (eff_min_sdf < active_floor_um));
+            last_gpu_frame_ms_.store(
+                static_cast<double>(vulkan_renderer_->get_telemetry().frame_time_ms),
+                std::memory_order_release);
+            rendered_frames_.fetch_add(1, std::memory_order_relaxed);
+            return vk_img;
         }
     }
 #endif

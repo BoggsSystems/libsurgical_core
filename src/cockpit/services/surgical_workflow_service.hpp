@@ -2,8 +2,11 @@
 
 #include "cockpit_services.hpp"
 #include "safety_interface.hpp"
+#include "vulkan_renderer.hpp"
+#include <atomic>
 #include <mutex>
 #include <memory>
+#include <vector>
 
 namespace SurgicalCore::Cockpit {
 
@@ -34,8 +37,21 @@ public:
     bool conclude_procedure() override;
     [[nodiscard]] bool is_procedure_concluded() const noexcept override;
 
+    void apply_workstation_profile_reload(const WorkstationProfileReloadState& state) override;
+    [[nodiscard]] WorkstationProfileReloadState get_active_profile_state() const override;
+    [[nodiscard]] uint64_t get_profile_reload_count() const noexcept override;
+    [[nodiscard]] std::string get_safety_floor_badge() const override;
+    [[nodiscard]] std::vector<std::string> get_preflight_checks() const override;
+
+    void attach_renderer(std::shared_ptr<SurgicalCore::Renderer::VulkanRenderer> renderer);
+    void attach_viewport_service(std::shared_ptr<IViewportSyncService> viewport_service);
+    void attach_mtls_server(std::shared_ptr<IMtlsProfileServer> mtls_server);
+
 private:
     std::shared_ptr<SurgicalCore::Safety::IIEC62304StateMachine> state_machine_;
+    std::shared_ptr<SurgicalCore::Renderer::VulkanRenderer> renderer_;
+    std::shared_ptr<IViewportSyncService> viewport_service_;
+    std::shared_ptr<IMtlsProfileServer> mtls_server_;
 
     mutable std::mutex mutex_;
     PatientRecord active_patient_{};
@@ -47,6 +63,9 @@ private:
 
     uint32_t current_stage_{1};
     StageClearanceMetrics current_metrics_{};
+
+    WorkstationProfileReloadState active_profile_{};
+    std::atomic<uint64_t> profile_reload_count_{0};
 };
 
 } // namespace SurgicalCore::Cockpit

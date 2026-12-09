@@ -123,12 +123,21 @@ void test_hardware_metal_gpu_1080p_4k_volume_and_sdf_shells() {
     const auto dev_info = renderer.get_device_info();
     std::cout << "  -> Renderer Device: " << dev_info.device_name << "\n";
 
-#if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
+#if defined(SURGICAL_CORE_NATIVE_VULKAN_LINKED)
+    V12_ASSERT(renderer.is_native_vulkan_linked());
+    V12_ASSERT(renderer.is_hardware_gpu());
+    V12_ASSERT(dev_info.is_native_vulkan_linked);
+    V12_ASSERT(dev_info.is_hardware_gpu);
+    V12_ASSERT(dev_info.backend_mode == Vulkan::ComputeBackendMode::MOLTENVK_PORTABILITY ||
+               dev_info.backend_mode == Vulkan::ComputeBackendMode::NATIVE_VULKAN_1_3);
+#elif defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
     V12_ASSERT(renderer.is_hardware_gpu());
     V12_ASSERT(dev_info.is_hardware_gpu);
     V12_ASSERT(dev_info.backend_mode == Vulkan::ComputeBackendMode::APPLE_METAL_HARDWARE_GPU);
     V12_ASSERT(std::string(dev_info.device_name).find("Metal Hardware GPU Compute") != std::string::npos);
+#endif
 
+#if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
     Metal::MetalGpuRaymarcher direct_gpu;
     V12_ASSERT(direct_gpu.is_available());
     V12_ASSERT(direct_gpu.is_unified_memory());
@@ -190,7 +199,7 @@ void test_hardware_metal_gpu_1080p_4k_volume_and_sdf_shells() {
     renderer.set_slice_plane(slice);
     renderer.set_config(cfg1080);
     renderer.bind_volume(vol);
-#if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
+#if defined(SURGICAL_CORE_NATIVE_VULKAN_LINKED) || (defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU))
     V12_ASSERT(renderer.bind_sdf_volume(sdf_um_xyz.data(), kDim, kDim, kDim, 1ULL));
 #endif
     renderer.set_modality_palette(0U); // OCT + Laser

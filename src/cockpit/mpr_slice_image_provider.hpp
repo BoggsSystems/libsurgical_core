@@ -18,6 +18,7 @@
 #include "onnx_inference_engine.hpp"
 #include "segmentation_types.hpp"
 #include "svo_volume.hpp"
+#include "vulkan_renderer.hpp"
 
 #if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
 #include "metal/metal_gpu_raymarcher.hpp"
@@ -51,8 +52,15 @@ public:
     void setSafetyFloorUm(float safety_floor_um);
     [[nodiscard]] float safetyFloorUm() const noexcept;
 
+    void setSdfWarnBandUm(float warn_band_um);
+    [[nodiscard]] float sdfWarnBandUm() const noexcept;
+
     void setArmedState(bool armed);
     [[nodiscard]] bool isArmedState() const noexcept;
+
+    [[nodiscard]] std::shared_ptr<SurgicalCore::Renderer::VulkanRenderer> vulkan_renderer() const noexcept {
+        return vulkan_renderer_;
+    }
 
     void setDefaultViewportResolution(uint32_t width, uint32_t height);
 
@@ -98,6 +106,7 @@ private:
     void refreshInferenceAndMeshLocked();
     void rebuildMarginMeshLocked();
     void rebuildSdfFieldLocked();
+    void syncVulkanRendererLocked();
     bool runOnnxSegmentationLocked();
 
     [[nodiscard]] float sampleNormalizedLocked(int x, int y, int z) const noexcept;
@@ -133,6 +142,7 @@ private:
 #if defined(__APPLE__) && defined(SURGICAL_CORE_HAS_METAL_GPU)
     std::unique_ptr<SurgicalCore::Renderer::Metal::MetalGpuRaymarcher> metal_gpu_;
 #endif
+    std::shared_ptr<SurgicalCore::Renderer::VulkanRenderer> vulkan_renderer_;
 
     std::unique_ptr<SurgicalCore::AI::ONNXInferenceEngine> onnx_engine_;
     std::unique_ptr<SurgicalCore::AI::MarginClearanceCalculator> clearance_calc_;
@@ -147,6 +157,7 @@ private:
     };
     uint32_t modality_palette_{0};
     float    safety_floor_um_{350.0f};
+    float    sdf_warn_band_um_{300.0f};
     float    computed_min_sdf_um_{950.0f};
     bool     armed_state_{false};
     uint32_t default_width_{1280};

@@ -24,6 +24,7 @@ set(AI_SOURCES
     ${AI_CORE_DIR}/streaming_ai_pipeline.cpp
     ${AI_CORE_DIR}/onnx_inference_engine.cpp
     ${AI_CORE_DIR}/onnx_container_guard.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/tensorrt/core/tensorrt_inference_backend.cpp
     ai_factory.cpp
 )
 
@@ -45,6 +46,7 @@ set(AI_HEADERS
     ${AI_CORE_DIR}/streaming_volume_buffer.hpp
     ${AI_CORE_DIR}/streaming_margin_broadcaster.hpp
     ${AI_CORE_DIR}/streaming_inference_orchestrator.hpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/tensorrt/include/tensorrt_inference_backend.hpp
     ai_factory.hpp
 )
 
@@ -52,6 +54,7 @@ add_library(surgical_ai STATIC ${AI_SOURCES} ${AI_HEADERS})
 target_include_directories(surgical_ai PUBLIC 
     ${AI_INCLUDE_DIR}
     ${AI_CORE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/tensorrt/include
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${SURGICAL_CORE_ROOT_DIR}/src/engine/oct_reconstruction/include
 )
@@ -246,6 +249,7 @@ else()
 endif()
 
 # Detect NVIDIA CUDA Toolkit and TensorRT C++ SDK (x86_64 & Jetson Orin JetPack aarch64)
+option(SC_ENABLE_TENSORRT "Enable NVIDIA TensorRT / CUDA Graph zero-copy backend (Jetson Orin SM87)" OFF)
 find_package(CUDAToolkit QUIET)
 find_path(TENSORRT_INCLUDE_DIR NAMES NvInfer.h
     PATHS
@@ -298,7 +302,7 @@ find_library(NVONNXPARSER_LIB NAMES nvonnxparser
 
 if(CUDAToolkit_FOUND AND TENSORRT_INCLUDE_DIR AND TENSORRT_LIB)
     message(STATUS "NVIDIA TensorRT found: ${TENSORRT_LIB}")
-    target_compile_definitions(surgical_ai PUBLIC SURGICAL_CORE_ENABLE_TENSORRT=1)
+    target_compile_definitions(surgical_ai PUBLIC SURGICAL_CORE_ENABLE_TENSORRT=1 SC_ENABLE_TENSORRT=1)
     target_include_directories(surgical_ai PUBLIC ${TENSORRT_INCLUDE_DIR})
     target_link_libraries(surgical_ai PUBLIC ${TENSORRT_LIB} CUDA::cudart)
     if(NVONNXPARSER_INCLUDE_DIR AND NVONNXPARSER_LIB)
@@ -308,5 +312,8 @@ if(CUDAToolkit_FOUND AND TENSORRT_INCLUDE_DIR AND TENSORRT_LIB)
         target_link_libraries(surgical_ai PUBLIC ${NVONNXPARSER_LIB})
     endif()
 else()
+    if(SC_ENABLE_TENSORRT)
+        message(WARNING "SC_ENABLE_TENSORRT=ON requested, but CUDA Toolkit / NvInfer not found; falling back to portable CPU mode.")
+    endif()
     message(STATUS "NVIDIA TensorRT not detected. Compiling in portable CPU simulation mode.")
 endif()

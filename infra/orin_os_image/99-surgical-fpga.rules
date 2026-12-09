@@ -1,0 +1,6 @@
+# SC-200 Trenz TE0712-02 (Artix-7 XC7A100T) PCIe Gen2 Endpoint Device Rules & ACL
+# Installed to /etc/udev/rules.d/99-surgical-fpga.rules
+
+SUBSYSTEM=="surgical_fpga", KERNEL=="surgical_fpga0", OWNER="root", GROUP="surgical", MODE="0660", TAG+="systemd", RUN+="/usr/bin/setfacl -m u:surgical:rw /dev/%k"
+SUBSYSTEM=="tee", KERNEL=="tee[0-9]*", OWNER="root", GROUP="tee", MODE="0660", TAG+="systemd"
+SUBSYSTEM=="tee", KERNEL=="teepriv[0-9]*", OWNER="root", GROUP="tee", MODE="0660", TAG+="systemd"

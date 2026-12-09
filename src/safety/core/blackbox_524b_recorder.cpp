@@ -8,6 +8,7 @@
 #include <iomanip>
 #include <limits>
 #include <openssl/bio.h>
+#include <openssl/crypto.h>
 #include <openssl/ec.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -235,6 +236,39 @@ BlackBox524BRecorder::BlackBox524BRecorder() {
 
 BlackBox524BRecorder::~BlackBox524BRecorder() {
     disable_persistent_wal();
+    if (!privkey_pem_.empty()) {
+        OPENSSL_cleanse(privkey_pem_.data(), privkey_pem_.size());
+    }
+}
+
+bool BlackBox524BRecorder::set_hardware_keystore(
+    std::shared_ptr<SurgicalCore::Security::IHardwareKeyStore> keystore,
+    std::string key_label)
+{
+    if (!keystore || !keystore->is_initialized() || key_label.empty()) {
+        return false;
+    }
+    SurgicalCore::Security::KeyMetadata meta;
+    std::string err;
+    if (!keystore->ensure_ecdsa_p256_key(key_label, meta, err) || meta.public_key_spki_pem.empty()) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lock(ledger_mutex_);
+    if (!privkey_pem_.empty()) {
+        OPENSSL_cleanse(privkey_pem_.data(), privkey_pem_.size());
+        privkey_pem_.clear();
+        privkey_pem_.shrink_to_fit();
+    }
+    pubkey_pem_ = std::move(meta.public_key_spki_pem);
+    hardware_keystore_ = std::move(keystore);
+    hardware_key_label_ = std::move(key_label);
+    return true;
+}
+
+bool BlackBox524BRecorder::has_hardware_keystore() const noexcept {
+    std::lock_guard<std::mutex> lock(ledger_mutex_);
+    return hardware_keystore_ != nullptr;
 }
 
 bool BlackBox524BRecorder::load_or_seal_identity_key(
@@ -845,6 +879,14 @@ size_t BlackBox524BRecorder::current_window_size() const noexcept {
 }
 
 std::string BlackBox524BRecorder::sign_ecdsa_p256_hex(const std::string& payload) const {
+    if (hardware_keystore_) {
+        std::vector<uint8_t> der_sig;
+        std::string err;
+        if (!hardware_keystore_->sign_payload_ecdsa_p256_der(hardware_key_label_, payload, der_sig, err)) {
+            return {};
+        }
+        return bytes_to_hex(der_sig.data(), der_sig.size());
+    }
     if (privkey_pem_.empty()) {
         return {};
     }

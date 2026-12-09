@@ -2,10 +2,10 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:300d929c-29f8-5d64-81f4-d8e9ba0a0b11",
+  "serialNumber": "urn:uuid:636ae692-edae-5096-b127-fe0b9b89fbe3",
   "version": 1,
   "metadata": {
-    "timestamp": "2026-12-08T20:07:10Z",
+    "timestamp": "2026-12-09T20:08:19Z",
     "tools": {
       "components": [
         {
@@ -32,7 +32,7 @@
       "properties": [
         {
           "name": "fda_524b:git_revision",
-          "value": "7f69ab545379231572861c703a0fe33964fbef61"
+          "value": "105be85e99f7522b490d4ef004e857dfeac05cc8"
         },
         {
           "name": "fda_524b:iec62304_safety_class",
@@ -93,7 +93,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "d6fd12fa8b701848ad61d53d849e17948abe775901158525ef4506928f2fa1ba"
+          "content": "c44c55a36aa4eb632296a8aac27956ce58dbfd87ed02b5055e035a5066494eca"
         }
       ],
       "purl": "pkg:generic/boggssystems/surgical_ai@1.0.0",
@@ -151,7 +151,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "54c72ce4f72fc071925727bd0e1cf03703b689dcde3206fe2f95a8ac2db56660"
+          "content": "7cd2038b5d221bbc02f14bf01970f69e65d816592045d334c41a5e4a3f74f50b"
         }
       ],
       "purl": "pkg:generic/boggssystems/surgical_benchmark@1.0.0",
@@ -238,7 +238,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "9684b3b1f7c1bec94d188fd25471371f498334024546dba36ad464e3313320aa"
+          "content": "7192d34bff7d09b6ea02de330ad55ebfa8f49111b54f0edca6d6d9180690fb55"
         }
       ],
       "purl": "pkg:generic/boggssystems/surgical_cockpit@1.0.0",
@@ -383,7 +383,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "f90860aceecebadad30ca7531fa8fb5989a7fe41948c76d9ac222640ec0d9481"
+          "content": "3c55bac7b8456b3acafd3544d0436acf5d0ad194251fdfd91a61370803f967c6"
         }
       ],
       "purl": "pkg:generic/boggssystems/surgical_renderer@1.0.0",
@@ -391,6 +391,35 @@
         {
           "name": "surgical_core:source_dir",
           "value": "src/engine/renderer"
+        },
+        {
+          "name": "surgical_core:language",
+          "value": "C++23"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:generic/boggssystems/surgical_robotics@1.0.0",
+      "supplier": {
+        "name": "Boggs Systems"
+      },
+      "group": "com.boggssystems.surgical_core",
+      "name": "surgical_robotics",
+      "version": "1.0.0",
+      "description": "SurgicalCore C++23 internal module (src/engine/robotics)",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "12017d93a46c8b9adf1e339728accbb62a8ba60caa27279c42aa4b8d9f6b31b2"
+        }
+      ],
+      "purl": "pkg:generic/boggssystems/surgical_robotics@1.0.0",
+      "properties": [
+        {
+          "name": "surgical_core:source_dir",
+          "value": "src/engine/robotics"
         },
         {
           "name": "surgical_core:language",
@@ -412,10 +441,39 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "4355c9e38ac35c9b503834a082e55d2988996cf8016526f5b74e3561e307620c"
+          "content": "c193e7b88e6773463709d3983a55212850165c3480287ba255ccfd79b0db0314"
         }
       ],
       "purl": "pkg:generic/boggssystems/surgical_hal@1.0.0",
+      "properties": [
+        {
+          "name": "surgical_core:source_dir",
+          "value": "src/hal"
+        },
+        {
+          "name": "surgical_core:language",
+          "value": "C++23"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:generic/boggssystems/surgical_hal_rtl_models@1.0.0",
+      "supplier": {
+        "name": "Boggs Systems"
+      },
+      "group": "com.boggssystems.surgical_core",
+      "name": "surgical_hal_rtl_models",
+      "version": "1.0.0",
+      "description": "SurgicalCore C++23 internal module (src/hal)",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "c193e7b88e6773463709d3983a55212850165c3480287ba255ccfd79b0db0314"
+        }
+      ],
+      "purl": "pkg:generic/boggssystems/surgical_hal_rtl_models@1.0.0",
       "properties": [
         {
           "name": "surgical_core:source_dir",
@@ -441,7 +499,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "a89a43989c56430124d0b3b89b3c908ddc2092fd9776852af1f6e95be3615ac3"
+          "content": "8a09bc81dfccde526a169087797c6b368847110c55184f372204d58128288d84"
         }
       ],
       "purl": "pkg:generic/boggssystems/surgical_safety@1.0.0",
@@ -449,6 +507,35 @@
         {
           "name": "surgical_core:source_dir",
           "value": "src/safety"
+        },
+        {
+          "name": "surgical_core:language",
+          "value": "C++23"
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:generic/boggssystems/surgical_security_pkcs11@1.0.0",
+      "supplier": {
+        "name": "Boggs Systems"
+      },
+      "group": "com.boggssystems.surgical_core",
+      "name": "surgical_security_pkcs11",
+      "version": "1.0.0",
+      "description": "SurgicalCore C++23 internal module (src/security/pkcs11)",
+      "scope": "required",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "3866d734077c5929a37d3c1c522e8796d2417fa361138de2b221c725019eb36f"
+        }
+      ],
+      "purl": "pkg:generic/boggssystems/surgical_security_pkcs11@1.0.0",
+      "properties": [
+        {
+          "name": "surgical_core:source_dir",
+          "value": "src/security/pkcs11"
         },
         {
           "name": "surgical_core:language",
@@ -470,7 +557,7 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "9fdb0979648881abe9e61f6ecaaa3532cc4dc888f9d6fe03f1c5d1eab13e6292"
+          "content": "20c5869141f2947e0711e70dcb95330479bfa8276b788c3b77daae40fcf7ae70"
         }
       ],
       "purl": "pkg:cargo/surgical_clinical@0.1.0",
@@ -499,22 +586,30 @@
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "bf0c7a5d98a603dc1a3ec955a5727eaacbff1a3edb94472067006b268a075240"
+          "content": "b519ca8e1ea945b8fed62250feaa9bd95c5c81fb48659ba5b96dbeed006c3d3b"
         }
       ],
       "purl": "pkg:generic/boggssystems/sc_fpga_saf01_rtl@1.0.0",
       "properties": [
         {
+          "name": "surgical_core:rtl_sha256:pcie_7x_0_sim_stub.sv",
+          "value": "1d5bb240236fdbc30ae1980fa33acbded796f88c02baf7262a09a387ce7b807d"
+        },
+        {
           "name": "surgical_core:rtl_sha256:sc_actuator_demux.sv",
-          "value": "2ee510eb8a8610ba3b718f8a0c58c6e1b9ad930c4e57d01b55c88f835bf2c6cf"
+          "value": "f27b3065f16c4c02a567df0531b18a3582eff18c42005ccf3dc4fb6534568a96"
         },
         {
           "name": "surgical_core:rtl_sha256:sc_artix7_pcie_top.sv",
-          "value": "b9db276abc7849cc8e508533d875b20644a032d499447f3df2f2c8fc900c3742"
+          "value": "12100464517fe68fef27dde5cc8130efe8a36d897f273f6a6183fe445676e034"
+        },
+        {
+          "name": "surgical_core:rtl_sha256:sc_fpga_diag_fat.sv",
+          "value": "d885e2bf653d25f943facdcd3d1a66b0d031a2e88c41d0c54f55e6572cadee06"
         },
         {
           "name": "surgical_core:rtl_sha256:sc_fpga_top.sv",
-          "value": "bd1825da1eb669cfc725fdd84d9766010f13a16b4bf848511c204fc9a51a7dcf"
+          "value": "4b5d373132fb44afe345b9f49fdf736b1b8c68a7c81383dd660e722ef4df8b33"
         },
         {
           "name": "surgical_core:rtl_sha256:sc_galvo_fifo.sv",
@@ -538,11 +633,11 @@
         },
         {
           "name": "surgical_core:rtl_sha256:sc_pkg.sv",
-          "value": "432fbcb68ab403dd2f79f0a59981dc1b6976880b3317d920e316a9277e2f6a47"
+          "value": "c6adf8b0749da859844c1a573e680611ec21a3dfc91704208b5bdd6242c7c0cf"
         },
         {
           "name": "surgical_core:rtl_sha256:sc_reg_axi_lite.sv",
-          "value": "c287295d94782a8be752c6e3539bb9080a2b8de7068d9ffe0cb7b34aca18e8c6"
+          "value": "01ba8d779519a69d5b44669ab1d12e64a2848fe1299aab31e78bb02a7527367f"
         },
         {
           "name": "surgical_core:rtl_sha256:sc_robot_canfd_phy.sv",
@@ -558,7 +653,7 @@
         },
         {
           "name": "surgical_core:rtl_module_count",
-          "value": "13"
+          "value": "15"
         }
       ]
     },
@@ -682,8 +777,11 @@
         "pkg:generic/boggssystems/surgical_sim_core@1.0.0",
         "pkg:generic/boggssystems/surgical_registration@1.0.0",
         "pkg:generic/boggssystems/surgical_renderer@1.0.0",
+        "pkg:generic/boggssystems/surgical_robotics@1.0.0",
         "pkg:generic/boggssystems/surgical_hal@1.0.0",
+        "pkg:generic/boggssystems/surgical_hal_rtl_models@1.0.0",
         "pkg:generic/boggssystems/surgical_safety@1.0.0",
+        "pkg:generic/boggssystems/surgical_security_pkcs11@1.0.0",
         "pkg:cargo/surgical_clinical@0.1.0",
         "pkg:generic/boggssystems/sc_fpga_saf01_rtl@1.0.0",
         "pkg:generic/boggssystems/micro_unet3d_64@1.0.0",
@@ -742,11 +840,23 @@
       "dependsOn": []
     },
     {
+      "ref": "pkg:generic/boggssystems/surgical_robotics@1.0.0",
+      "dependsOn": []
+    },
+    {
       "ref": "pkg:generic/boggssystems/surgical_hal@1.0.0",
       "dependsOn": []
     },
     {
+      "ref": "pkg:generic/boggssystems/surgical_hal_rtl_models@1.0.0",
+      "dependsOn": []
+    },
+    {
       "ref": "pkg:generic/boggssystems/surgical_safety@1.0.0",
+      "dependsOn": []
+    },
+    {
+      "ref": "pkg:generic/boggssystems/surgical_security_pkcs11@1.0.0",
       "dependsOn": []
     },
     {

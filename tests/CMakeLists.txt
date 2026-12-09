@@ -311,3 +311,4 @@ endif()
 
 
 
+include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests_rtl_verilator.cmake)

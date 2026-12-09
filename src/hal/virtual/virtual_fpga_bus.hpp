@@ -45,7 +45,7 @@ public:
     [[nodiscard]] uint32_t get_fifo_frames_pushed() const {
         return fifo_frames_pushed_.load(std::memory_order_relaxed);
     }
-    [[nodiscard]] uint32_t get_phy_frames_dispatched(uint8_t phy_id) const {
+    [[nodiscard]] uint32_t get_phy_frames_dispatched(uint8_t phy_id) const override {
         if (phy_id < phy_frames_dispatched_.size()) {
             return phy_frames_dispatched_[phy_id].load(std::memory_order_relaxed);
         }
@@ -54,8 +54,20 @@ public:
     [[nodiscard]] uint64_t get_last_pushed_frame64() const {
         return last_pushed_frame64_.load(std::memory_order_acquire);
     }
-    void set_watchdog_timeout_ms(uint32_t timeout_ms) {
+    void set_watchdog_timeout_ms(uint32_t timeout_ms) override {
         watchdog_timeout_ms_.store(timeout_ms, std::memory_order_release);
+    }
+
+    [[nodiscard]] const char* backend_name() const noexcept override { return "VirtualFPGABus"; }
+
+    /// Virtual BAR0 mirror of the physical 24V E-Stop loop (REG_ESTOP_STATE).
+    void set_estop_loop_closed(bool closed_ok) override {
+        registers_[FPGARegisters::REG_ESTOP_STATE >> 2].store(closed_ok ? 1U : 0U, std::memory_order_release);
+    }
+
+    /// Deterministic simulation DNA_PORT value exposed at BAR0 0x08C / 0x090 (read-only).
+    [[nodiscard]] static constexpr uint64_t simulated_silicon_dna() noexcept {
+        return SiliconDna::kSimulationDna57;
     }
 
 private:

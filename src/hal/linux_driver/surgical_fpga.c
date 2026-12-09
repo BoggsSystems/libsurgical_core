@@ -11,6 +11,11 @@
  *   - Zero-copy userspace BAR0 MMIO mmap() & coherent DMA ring mmap()
  *   - Explicit module_param(emulate_without_hw, bool, 0444) fallback strictly for
  *     headless CI VMs without physical Xilinx PCIe silicon.
+ *   - SC-200 REV 2.2 PCIe link contract enforcement at probe: Artix-7 7-Series
+ *     integrated PCIe block, Gen2 5.0 GT/s, x1/x2/x4 (default x4), 100 MHz HCSL
+ *     REFCLK. Gen1 2.5 GT/s or a link narrower than expected_lanes fails probe
+ *     unless allow_degraded_link=1. Faster-than-Gen2 links only warn.
+ *   - 57-bit DNA_PORT silicon identity (BAR0 0x08C/0x090) via ioctl and sysfs.
  */
 
 #include <linux/init.h>
@@ -34,6 +39,7 @@
 #include <linux/hrtimer.h>
 #include <linux/ktime.h>
 #include <linux/version.h>
+#include <linux/bitfield.h>
 
 #include "surgical_fpga_uapi.h"
 
@@ -46,6 +52,16 @@ static bool emulate_without_hw = false;
 module_param(emulate_without_hw, bool, 0444);
 MODULE_PARM_DESC(emulate_without_hw,
                  "Enable RAM-backed BAR0/DMA emulation solely for CI VMs without physical PCIe silicon");
+
+static bool allow_degraded_link = false;
+module_param(allow_degraded_link, bool, 0444);
+MODULE_PARM_DESC(allow_degraded_link,
+                 "Bench-only override: continue probe on a degraded PCIe link (Gen1 2.5 GT/s or fewer lanes than expected_lanes)");
+
+static uint expected_lanes = SURGICAL_PCIE_DEFAULT_LANES;
+module_param(expected_lanes, uint, 0444);
+MODULE_PARM_DESC(expected_lanes,
+                 "Expected negotiated PCIe lane width for this TE0712-02 build: 1, 2 or 4 (default 4)");
 
 struct surgical_fpga_dev {
     struct pci_dev *pdev;
@@ -72,6 +88,9 @@ struct surgical_fpga_dev {
     unsigned int dma_order;
 
     int msi_irq;
+
+    /* SC-200 REV 2.2 PCIe Gen2 link snapshot captured at probe */
+    struct surgical_fpga_link_info link_info;
 
     bool dma_active;
     struct hrtimer dma_timer;
@@ -144,6 +163,129 @@ static inline void sync_emulated_bar0_status(struct surgical_fpga_dev *dev) {
     regs[SURGICAL_REG_CRATER_DEPTH_UM / 4]     = dev->crater_depth_um;
     regs[SURGICAL_REG_ENERGY_DELIVERED_UJ / 4] = dev->energy_delivered_uj;
     regs[SURGICAL_REG_VAPORIZED_VOXELS / 4]    = dev->vaporized_voxels;
+}
+
+/* =========================================================================
+ * SC-200 REV 2.2 Silicon DNA & PCIe Gen2 Link Contract Helpers
+ * ========================================================================= */
+static void sc_read_silicon_dna(struct surgical_fpga_dev *dev, struct surgical_fpga_silicon_dna *dna) {
+    memset(dna, 0, sizeof(*dna));
+    dna->dna_lo = sc_bar0_read32(dev, SURGICAL_REG_SILICON_DNA_LO);
+    dna->dna_hi = sc_bar0_read32(dev, SURGICAL_REG_SILICON_DNA_HI);
+    dna->dna_57 = (((uint64_t)(dna->dna_hi & SURGICAL_DNA_HI_MASK)) << 32) | (uint64_t)dna->dna_lo;
+    dna->valid  = (dna->dna_hi & SURGICAL_DNA_HI_VALID_BIT) ? 1U : 0U;
+}
+
+/* PCI_EXP_LNKSTA_CLS / PCI_EXP_LNKCAP_SLS encoding -> GT/s x10 (informational decode only) */
+static uint32_t sc_link_speed_code_to_gts_x10(uint32_t code) {
+    switch (code) {
+    case SURGICAL_PCIE_SPEED_CODE_2_5GT: return 25U;
+    case SURGICAL_PCIE_SPEED_CODE_5_0GT: return 50U;
+    case 3U: return 80U;   /* faster than contract: warn only */
+    case 4U: return 160U;
+    case 5U: return 320U;
+    default: return 0U;
+    }
+}
+
+static void sc_fill_emulated_link_info(struct surgical_fpga_dev *dev) {
+    struct surgical_fpga_link_info *li = &dev->link_info;
+    uint32_t lanes = (expected_lanes == 1U || expected_lanes == 2U || expected_lanes == 4U)
+                         ? expected_lanes : SURGICAL_PCIE_DEFAULT_LANES;
+
+    memset(li, 0, sizeof(*li));
+    li->cur_speed_code    = SURGICAL_PCIE_EXPECTED_SPEED_CODE;
+    li->cur_speed_gts_x10 = SURGICAL_PCIE_EXPECTED_GTS_X10;
+    li->cur_width         = lanes;
+    li->max_speed_code    = SURGICAL_PCIE_EXPECTED_SPEED_CODE;
+    li->max_speed_gts_x10 = SURGICAL_PCIE_EXPECTED_GTS_X10;
+    li->max_width         = lanes;
+    li->expected_width    = lanes;
+    li->gen2_ok           = 1U;
+    li->override_allowed  = allow_degraded_link ? 1U : 0U;
+    li->emulated          = 1U;
+}
+
+/*
+ * Capture PCI_EXP_LNKSTA/LNKCAP and enforce the SC-200 REV 2.2 Gen2 contract:
+ *   - expected: 5.0 GT/s (PCI_EXP_LNKSTA_CLS_5_0GB) at expected_lanes (x1/x2/x4)
+ *   - Gen1 2.5 GT/s or narrower link: dev_warn + -ENODEV unless allow_degraded_link=1
+ *   - anything faster than 5.0 GT/s: dev_warn only (never required)
+ */
+static int sc_check_pcie_link(struct surgical_fpga_dev *dev, struct pci_dev *pdev) {
+    struct surgical_fpga_link_info *li = &dev->link_info;
+    u16 lnksta = 0;
+    u32 lnkcap = 0;
+    bool slow;
+    bool narrow;
+    int ret;
+
+    memset(li, 0, sizeof(*li));
+
+    if (expected_lanes != 1U && expected_lanes != 2U && expected_lanes != 4U) {
+        dev_warn(&pdev->dev, "expected_lanes=%u invalid (TE0712-02 supports x1/x2/x4); using x%u\n",
+                 expected_lanes, SURGICAL_PCIE_DEFAULT_LANES);
+        expected_lanes = SURGICAL_PCIE_DEFAULT_LANES;
+    }
+    li->expected_width   = expected_lanes;
+    li->override_allowed = allow_degraded_link ? 1U : 0U;
+
+    if (!pci_is_pcie(pdev)) {
+        dev_err(&pdev->dev, "Device exposes no PCI Express capability; cannot verify Gen2 link\n");
+        li->degraded = 1U;
+        return allow_degraded_link ? 0 : -ENODEV;
+    }
+
+    ret = pcie_capability_read_word(pdev, PCI_EXP_LNKSTA, &lnksta);
+    if (ret) {
+        dev_err(&pdev->dev, "Failed to read PCI_EXP_LNKSTA: %d\n", ret);
+        return pcibios_err_to_errno(ret);
+    }
+    ret = pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP, &lnkcap);
+    if (ret) {
+        dev_err(&pdev->dev, "Failed to read PCI_EXP_LNKCAP: %d\n", ret);
+        return pcibios_err_to_errno(ret);
+    }
+
+    li->cur_speed_code    = (uint32_t)(lnksta & PCI_EXP_LNKSTA_CLS);
+    li->cur_speed_gts_x10 = sc_link_speed_code_to_gts_x10(li->cur_speed_code);
+    li->cur_width         = (uint32_t)FIELD_GET(PCI_EXP_LNKSTA_NLW, lnksta);
+    li->max_speed_code    = (uint32_t)(lnkcap & PCI_EXP_LNKCAP_SLS);
+    li->max_speed_gts_x10 = sc_link_speed_code_to_gts_x10(li->max_speed_code);
+    li->max_width         = (uint32_t)FIELD_GET(PCI_EXP_LNKCAP_MLW, lnkcap);
+
+    slow   = li->cur_speed_code < PCI_EXP_LNKSTA_CLS_5_0GB;
+    narrow = li->cur_width < expected_lanes;
+    li->gen2_ok  = slow ? 0U : 1U;
+    li->degraded = (slow || narrow) ? 1U : 0U;
+
+    dev_info(&pdev->dev,
+             "PCIe link: %u.%u GT/s x%u (endpoint cap %u.%u GT/s x%u); SC-200 contract Gen2 5.0 GT/s x%u, 100 MHz HCSL REFCLK\n",
+             li->cur_speed_gts_x10 / 10U, li->cur_speed_gts_x10 % 10U, li->cur_width,
+             li->max_speed_gts_x10 / 10U, li->max_speed_gts_x10 % 10U, li->max_width,
+             expected_lanes);
+
+    if (li->cur_speed_code > PCI_EXP_LNKSTA_CLS_5_0GB)
+        dev_warn(&pdev->dev,
+                 "PCIe link reports %u.%u GT/s, faster than the contracted Gen2 5.0 GT/s (Artix-7 7-Series PCIe block); continuing\n",
+                 li->cur_speed_gts_x10 / 10U, li->cur_speed_gts_x10 % 10U);
+
+    if (li->degraded) {
+        dev_warn(&pdev->dev,
+                 "DEGRADED PCIe link: %s%s%s (got %u.%u GT/s x%u, expected 5.0 GT/s x%u)\n",
+                 slow ? "below Gen2 5.0 GT/s" : "",
+                 (slow && narrow) ? ", " : "",
+                 narrow ? "narrower than expected_lanes" : "",
+                 li->cur_speed_gts_x10 / 10U, li->cur_speed_gts_x10 % 10U, li->cur_width,
+                 expected_lanes);
+        if (!allow_degraded_link) {
+            dev_err(&pdev->dev,
+                    "Refusing to bind on degraded link (check REFCLK/lane routing; load with allow_degraded_link=1 for bench use only)\n");
+            return -ENODEV;
+        }
+        dev_warn(&pdev->dev, "allow_degraded_link=1: continuing on degraded PCIe link (NOT for clinical use)\n");
+    }
+    return 0;
 }
 
 /*
@@ -633,6 +775,28 @@ static long surgical_fpga_ioctl(struct file *filp, unsigned int cmd, unsigned lo
         spin_unlock_irqrestore(&dev->lock, flags);
         return 0;
 
+    case SURGICAL_IOC_GET_LINK_INFO: {
+        struct surgical_fpga_link_info li;
+        spin_lock_irqsave(&dev->lock, flags);
+        li = dev->link_info;
+        spin_unlock_irqrestore(&dev->lock, flags);
+
+        if (copy_to_user((void __user *)arg, &li, sizeof(li)))
+            return -EFAULT;
+        return 0;
+    }
+
+    case SURGICAL_IOC_GET_SILICON_DNA: {
+        struct surgical_fpga_silicon_dna dna;
+        spin_lock_irqsave(&dev->lock, flags);
+        sc_read_silicon_dna(dev, &dna);
+        spin_unlock_irqrestore(&dev->lock, flags);
+
+        if (copy_to_user((void __user *)arg, &dna, sizeof(dna)))
+            return -EFAULT;
+        return 0;
+    }
+
     default:
         return -ENOTTY;
     }
@@ -695,6 +859,53 @@ static const struct file_operations surgical_fops = {
     .read           = surgical_fpga_read,
 };
 
+/* =========================================================================
+ * sysfs attributes on /sys/class/surgical_fpga/surgical_fpga0/
+ * ========================================================================= */
+static ssize_t link_speed_show(struct device *d, struct device_attribute *attr, char *buf) {
+    struct surgical_fpga_dev *dev = dev_get_drvdata(d);
+    (void)attr;
+    return sysfs_emit(buf, "%u.%u GT/s\n", dev->link_info.cur_speed_gts_x10 / 10U,
+                      dev->link_info.cur_speed_gts_x10 % 10U);
+}
+static DEVICE_ATTR_RO(link_speed);
+
+static ssize_t link_width_show(struct device *d, struct device_attribute *attr, char *buf) {
+    struct surgical_fpga_dev *dev = dev_get_drvdata(d);
+    (void)attr;
+    return sysfs_emit(buf, "%u\n", dev->link_info.cur_width);
+}
+static DEVICE_ATTR_RO(link_width);
+
+static ssize_t link_degraded_show(struct device *d, struct device_attribute *attr, char *buf) {
+    struct surgical_fpga_dev *dev = dev_get_drvdata(d);
+    (void)attr;
+    return sysfs_emit(buf, "%u\n", dev->link_info.degraded);
+}
+static DEVICE_ATTR_RO(link_degraded);
+
+static ssize_t silicon_dna_show(struct device *d, struct device_attribute *attr, char *buf) {
+    struct surgical_fpga_dev *dev = dev_get_drvdata(d);
+    struct surgical_fpga_silicon_dna dna;
+    unsigned long flags;
+    (void)attr;
+    spin_lock_irqsave(&dev->lock, flags);
+    sc_read_silicon_dna(dev, &dna);
+    spin_unlock_irqrestore(&dev->lock, flags);
+    return sysfs_emit(buf, "0x%015llx %s\n", (unsigned long long)dna.dna_57,
+                      dna.valid ? "valid" : "invalid");
+}
+static DEVICE_ATTR_RO(silicon_dna);
+
+static struct attribute *surgical_fpga_attrs[] = {
+    &dev_attr_link_speed.attr,
+    &dev_attr_link_width.attr,
+    &dev_attr_link_degraded.attr,
+    &dev_attr_silicon_dna.attr,
+    NULL,
+};
+ATTRIBUTE_GROUPS(surgical_fpga);
+
 static int surgical_register_chrdev_node(struct surgical_fpga_dev *dev, struct device *parent) {
     int ret;
 
@@ -718,7 +929,8 @@ static int surgical_register_chrdev_node(struct surgical_fpga_dev *dev, struct d
         goto err_cdev;
     }
 
-    dev->device = device_create(dev->class, parent, dev->devt, dev, SURGICAL_FPGA_DEV_NAME);
+    dev->device = device_create_with_groups(dev->class, parent, dev->devt, dev,
+                                            surgical_fpga_groups, SURGICAL_FPGA_DEV_NAME);
     if (IS_ERR(dev->device)) {
         ret = PTR_ERR(dev->device);
         goto err_class;
@@ -759,6 +971,7 @@ MODULE_DEVICE_TABLE(pci, surgical_pci_tbl);
 
 static int surgical_pci_probe(struct pci_dev *pdev, const struct pci_device_id *ent) {
     struct surgical_fpga_dev *dev = &g_dev;
+    struct surgical_fpga_silicon_dna dna;
     uint32_t magic;
     uint32_t fw_ver;
     int ret;
@@ -776,6 +989,11 @@ static int surgical_pci_probe(struct pci_dev *pdev, const struct pci_device_id *
         dev_err(&pdev->dev, "pci_enable_device failed: %d\n", ret);
         return ret;
     }
+
+    /* SC-200 REV 2.2: enforce Gen2 5.0 GT/s x{1,2,4} before claiming any resources */
+    ret = sc_check_pcie_link(dev, pdev);
+    if (ret)
+        goto err_disable;
 
     ret = pci_request_regions(pdev, "surgical_fpga");
     if (ret) {
@@ -819,6 +1037,14 @@ static int surgical_pci_probe(struct pci_dev *pdev, const struct pci_device_id *
         goto err_iounmap;
     }
 
+    sc_read_silicon_dna(dev, &dna);
+    if (dna.valid)
+        dev_info(&pdev->dev, "Artix-7 DNA_PORT silicon DNA: 0x%015llx\n",
+                 (unsigned long long)dna.dna_57);
+    else
+        dev_warn(&pdev->dev, "Silicon DNA not valid (REG_SILICON_DNA_HI=0x%08x); DNA_PORT readout pending or bitstream predates REV 2.2\n",
+                 dna.dna_hi);
+
     dev->dma_virt = dma_alloc_coherent(&pdev->dev, SURGICAL_DMA_TOTAL_SIZE,
                                        &dev->dma_handle, GFP_KERNEL);
     if (!dev->dma_virt) {
@@ -853,8 +1079,11 @@ static int surgical_pci_probe(struct pci_dev *pdev, const struct pci_device_id *
     pci_set_drvdata(pdev, dev);
     g_pci_device_probed = true;
     dev_info(&pdev->dev,
-             "SurgicalCore Artix-7 PCIe BAR0 (0x%llx, FW 0x%08x), MSI IRQ %d & 4MB Coherent DMA online\n",
-             (unsigned long long)dev->bar0_phys, fw_ver, dev->msi_irq);
+             "SurgicalCore Artix-7 PCIe Gen2 BAR0 (0x%llx, FW 0x%08x), %u.%u GT/s x%u%s, MSI IRQ %d & 4MB Coherent DMA online\n",
+             (unsigned long long)dev->bar0_phys, fw_ver,
+             dev->link_info.cur_speed_gts_x10 / 10U, dev->link_info.cur_speed_gts_x10 % 10U,
+             dev->link_info.cur_width, dev->link_info.degraded ? " [DEGRADED-OVERRIDE]" : "",
+             dev->msi_irq);
     return 0;
 
 err_req_irq:
@@ -946,6 +1175,10 @@ static int surgical_init_emulated_fallback(struct surgical_fpga_dev *dev) {
     regs[SURGICAL_REG_MANIFOLD_VENT_ALLOW / 4] = 1U;
     regs[SURGICAL_REG_MIN_SDF_UM / 4]          = 10000U;
     regs[SURGICAL_REG_ACTIVE_PHY_MASK / 4]     = 0x0000003FU;
+    regs[SURGICAL_REG_SILICON_DNA_LO / 4]      = (uint32_t)(SURGICAL_DNA_SIMULATION_57 & 0xFFFFFFFFULL);
+    regs[SURGICAL_REG_SILICON_DNA_HI / 4]      = (uint32_t)((SURGICAL_DNA_SIMULATION_57 >> 32) & SURGICAL_DNA_HI_MASK) |
+                                                 SURGICAL_DNA_HI_VALID_BIT;
+    sc_fill_emulated_link_info(dev);
     sync_emulated_bar0_status(dev);
 
     ret = surgical_register_chrdev_node(dev, NULL);

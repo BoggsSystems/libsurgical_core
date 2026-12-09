@@ -89,6 +89,9 @@ struct SteadyStateBenchmarkMetrics {
     double   min_loop_latency_ms{0.0};
     double   max_loop_latency_ms{0.0};
     double   mean_onnx_inference_ms{0.0};
+    /// Mean wall time spent lock-stepping with the FPGA pacer per frame (simulated RTL clock cycles on
+    /// VerilatorFPGABus; ~0 on VirtualFPGABus). Excluded from the host loop latency figures above.
+    double   mean_hw_pacer_sync_ms{0.0};
     int32_t  steady_state_min_sdf_um{0};
     uint32_t phy_frames_dispatched{0};
     uint64_t blackbox_frames_recorded{0};
@@ -134,6 +137,20 @@ struct HazardVerificationResult {
 };
 
 /**
+ * @brief FPGA BAR0 backend selection for ProcedureProfileRunner.
+ *
+ * `Auto` resolves to the cycle-accurate `VerilatorFPGABus` (Verilator-compiled
+ * `sc_artix7_pcie_top.sv` + `sc_pcie_axi_bridge.sv` + `sc_fpga_top.sv`) whenever the build defines
+ * `SURGICAL_CORE_HAS_VERILATOR`, otherwise to the behavioral `VirtualFPGABus`. The environment
+ * variable `SURGICAL_CORE_FPGA_BACKEND=virtual|verilator` overrides `Auto`.
+ */
+enum class FpgaBackendPreference : uint8_t {
+    Auto      = 0,
+    Virtual   = 1,
+    Verilator = 2
+};
+
+/**
  * @brief End-to-End Multi-Modal Procedure Profile Runner & 20-Scenario Hazard Matrix Verifier.
  *
  * Consumes a `WorkstationProfilePacket v2.0` JSON profile (from disk or standalone embedded fallback),
@@ -146,10 +163,32 @@ struct HazardVerificationResult {
 class ProcedureProfileRunner {
 public:
     ProcedureProfileRunner();
+    /// Injects a specific IFPGABus backend (VirtualFPGABus, VerilatorFPGABus, LinuxFPGABus, ...).
+    explicit ProcedureProfileRunner(std::shared_ptr<HAL::IFPGABus> fpga_bus);
+    /// Selects the backend by preference (see FpgaBackendPreference).
+    explicit ProcedureProfileRunner(FpgaBackendPreference backend);
     ~ProcedureProfileRunner();
 
     ProcedureProfileRunner(const ProcedureProfileRunner&) = delete;
     ProcedureProfileRunner& operator=(const ProcedureProfileRunner&) = delete;
+
+    /// Creates the FPGA BAR0 backend for a preference (Auto honours SURGICAL_CORE_FPGA_BACKEND).
+    [[nodiscard]] static std::shared_ptr<HAL::IFPGABus> make_fpga_bus(
+        FpgaBackendPreference backend = FpgaBackendPreference::Auto);
+    /// True when this build links the Verilator RTL models (SURGICAL_CORE_HAS_VERILATOR).
+    [[nodiscard]] static constexpr bool verilator_rtl_available() noexcept {
+#ifdef SURGICAL_CORE_HAS_VERILATOR
+        return true;
+#else
+        return false;
+#endif
+    }
+
+    /// Replaces the FPGA BAR0 backend (takes effect on the next configure_and_arm()).
+    void set_fpga_bus(std::shared_ptr<HAL::IFPGABus> fpga_bus);
+    /// Active FPGA BAR0 backend (created lazily on first configure_and_arm() if not injected).
+    [[nodiscard]] std::shared_ptr<HAL::IFPGABus> fpga_bus() const noexcept;
+    [[nodiscard]] std::string fpga_backend_name() const;
 
     [[nodiscard]] static std::vector<std::string> canonical_profile_ids();
     [[nodiscard]] static std::string embedded_canonical_profile_json(const std::string& profile_id);
@@ -219,6 +258,8 @@ private:
     std::unique_ptr<Impl> impl_;
 
     bool rearm_bar0_nominal();
+    void restore_physical_safety_loop();
+    [[nodiscard]] uint64_t pacer_frame_period_ns() const noexcept;
     bool execute_single_closed_loop_tick(double& out_loop_ms, double& out_onnx_ms, int32_t& out_min_sdf_um);
     [[nodiscard]] HAL::ActuatorSetpoint build_nominal_setpoint(uint32_t tick_idx, bool gate_open) const noexcept;
     [[nodiscard]] HAL::ActuatorSetpoint compute_se3_closed_loop_setpoint(

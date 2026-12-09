@@ -60,22 +60,58 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 if(verilator_FOUND)
+    # -------------------------------------------------------------------------------------------
+    # SC-200 REV 2.2 cycle-accurate RTL models (Verilator)
+    #   Vsc_artix7_pcie_top : full Artix-7 XC7A100T physical top (sc_artix7_pcie_top.sv)
+    #                         -> sc_pcie_axi_bridge.sv (125 MHz <-> 100 MHz CDC)
+    #                         -> sc_fpga_top.sv + every RTL submodule,
+    #                         with the Xilinx pcie_7x_0 Gen2 x4 hard block replaced by the
+    #                         simulation-only endpoint model pcie_7x_0_sim_stub.sv (SC200_PCIE_SIM).
+    #                         Backs VerilatorFPGABus (real 64-bit MWr / MRd / CplD TLPs).
+    #   Vsc_fpga_diag_fat   : Stage-8A factory diagnostic bitstream top (sc_fpga_diag_fat.sv).
+    # -------------------------------------------------------------------------------------------
     set(RTL_DIR ${SURGICAL_CORE_ROOT_DIR}/hardware/rtl)
-    verilate(surgical_hal
-        PREFIX Vsc_fpga_top
-        TOP_MODULE sc_fpga_top
+    set(SC200_PCIE_LINK_WIDTH 4 CACHE STRING "SC-200 PCIe Gen2 link width for the Verilator model (1, 2 or 4)")
+    set_property(CACHE SC200_PCIE_LINK_WIDTH PROPERTY STRINGS 1 2 4)
+
+    set(SC_RTL_CORE_SOURCES
+        ${RTL_DIR}/sc_pkg.sv
+        ${RTL_DIR}/sc_galvo_fifo.sv
+        ${RTL_DIR}/sc_safety_saf01.sv
+        ${RTL_DIR}/sc_pacer_20khz.sv
+        ${RTL_DIR}/sc_xy2_100_phy.sv
+        ${RTL_DIR}/sc_hifu_spi_phy.sv
+        ${RTL_DIR}/sc_robot_canfd_phy.sv
+        ${RTL_DIR}/sc_ire_hv_phy.sv
+        ${RTL_DIR}/sc_actuator_demux.sv
+        ${RTL_DIR}/sc_reg_axi_lite.sv
+        ${RTL_DIR}/sc_fpga_top.sv
+    )
+
+    add_library(surgical_hal_rtl_models STATIC ${CMAKE_CURRENT_SOURCE_DIR}/verilator/sc_verilated_runtime.cpp)
+    verilate(surgical_hal_rtl_models
+        PREFIX Vsc_artix7_pcie_top
+        TOP_MODULE sc_artix7_pcie_top
+        VERILATOR_ARGS -DSC200_PCIE_SIM -GPCIE_LINK_WIDTH=${SC200_PCIE_LINK_WIDTH} -O3
+        SOURCES
+            ${SC_RTL_CORE_SOURCES}
+            ${RTL_DIR}/sc_pcie_axi_bridge.sv
+            ${RTL_DIR}/pcie_7x_0_sim_stub.sv
+            ${RTL_DIR}/sc_artix7_pcie_top.sv
+    )
+    verilate(surgical_hal_rtl_models
+        PREFIX Vsc_fpga_diag_fat
+        TOP_MODULE sc_fpga_diag_fat
+        VERILATOR_ARGS -O3
         SOURCES
             ${RTL_DIR}/sc_pkg.sv
-            ${RTL_DIR}/sc_galvo_fifo.sv
-            ${RTL_DIR}/sc_safety_saf01.sv
-            ${RTL_DIR}/sc_pacer_20khz.sv
-            ${RTL_DIR}/sc_xy2_100_phy.sv
-            ${RTL_DIR}/sc_hifu_spi_phy.sv
-            ${RTL_DIR}/sc_robot_canfd_phy.sv
-            ${RTL_DIR}/sc_ire_hv_phy.sv
-            ${RTL_DIR}/sc_actuator_demux.sv
-            ${RTL_DIR}/sc_reg_axi_lite.sv
-            ${RTL_DIR}/sc_fpga_top.sv
+            ${RTL_DIR}/sc_fpga_diag_fat.sv
     )
-    target_compile_definitions(surgical_hal PUBLIC SURGICAL_CORE_HAS_VERILATOR=1)
+    # Generated C++ is third-party style code: keep it optimized and quiet regardless of build type
+    target_compile_options(surgical_hal_rtl_models PRIVATE -O2 -w)
+
+    target_link_libraries(surgical_hal PUBLIC surgical_hal_rtl_models)
+    target_compile_definitions(surgical_hal PUBLIC
+        SURGICAL_CORE_HAS_VERILATOR=1
+        SC200_VERILATOR_PCIE_LINK_WIDTH=${SC200_PCIE_LINK_WIDTH})
 endif()

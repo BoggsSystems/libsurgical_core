@@ -4,8 +4,11 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
+#include <string_view>
 
 #ifdef __linux__
 #include <cerrno>
@@ -19,7 +22,22 @@
 namespace SurgicalCore::HAL {
 
 LinuxFPGABus::LinuxFPGABus(const std::string& dev_node)
-    : dev_path_(dev_node), bar0_size_(SURGICAL_FPGA_BAR0_SIZE) {
+    : LinuxFPGABus(dev_node, false) {}
+
+LinuxFPGABus::LinuxFPGABus(const std::string& dev_node, bool allow_degraded_link)
+    : dev_path_(dev_node),
+      bar0_size_(SURGICAL_FPGA_BAR0_SIZE),
+      allow_degraded_link_(allow_degraded_link || env_allows_degraded_link()) {
+    open_device();
+    if (bar0_mmap_ && !validate_pcie_link()) {
+        std::cerr << "[LinuxFPGABus] Error: PCIe link below SC-200 REV 2.2 Gen2 5.0 GT/s contract; "
+                  << "refusing to attach (set " << kAllowDegradedLinkEnv
+                  << "=1 or allow_degraded_link=true for bench use only)" << std::endl;
+        close_device();
+    }
+}
+
+void LinuxFPGABus::open_device() {
 #ifdef __linux__
     fd_ = open(dev_path_.c_str(), O_RDWR | O_SYNC);
     if (fd_ < 0) {
@@ -45,12 +63,7 @@ LinuxFPGABus::LinuxFPGABus(const std::string& dev_node)
 #endif
 }
 
-LinuxFPGABus::LinuxFPGABus(volatile uint32_t* external_bar0_mmio, size_t bar0_bytes)
-    : bar0_mmap_(external_bar0_mmio),
-      bar0_size_(bar0_bytes),
-      owns_mmap_(false) {}
-
-LinuxFPGABus::~LinuxFPGABus() {
+void LinuxFPGABus::close_device() noexcept {
 #ifdef __linux__
     if (owns_mmap_ && bar0_mmap_ && bar0_mmap_ != MAP_FAILED) {
         munmap(const_cast<uint32_t*>(bar0_mmap_), bar0_size_);
@@ -60,7 +73,18 @@ LinuxFPGABus::~LinuxFPGABus() {
         fd_ = -1;
     }
 #endif
+    owns_mmap_ = false;
     bar0_mmap_ = nullptr;
+}
+
+LinuxFPGABus::LinuxFPGABus(volatile uint32_t* external_bar0_mmio, size_t bar0_bytes)
+    : bar0_mmap_(external_bar0_mmio),
+      bar0_size_(bar0_bytes),
+      owns_mmap_(false),
+      allow_degraded_link_(env_allows_degraded_link()) {}
+
+LinuxFPGABus::~LinuxFPGABus() {
+    close_device();
 }
 
 uint32_t LinuxFPGABus::read_reg32(uint32_t offset) {
@@ -330,6 +354,164 @@ int LinuxFPGABus::wait_interrupt_ms(int timeout_ms) {
     (void)timeout_ms;
     return 0;
 #endif
+}
+
+// ===========================================================================
+// SC-200 REV 2.2 PCIe Gen2 link contract & DNA_PORT silicon identity
+// ===========================================================================
+
+bool LinuxFPGABus::env_allows_degraded_link() noexcept {
+    const char* v = std::getenv(kAllowDegradedLinkEnv);
+    return v != nullptr && (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 ||
+                            std::strcmp(v, "yes") == 0);
+}
+
+float LinuxFPGABus::parse_sysfs_link_speed(const std::string& text) noexcept {
+    // Accepts "5.0 GT/s PCIe", "5 GT/s", "2.5 GT/s PCIe"; "Unknown" -> 0.0
+    const char* begin = text.c_str();
+    char* end = nullptr;
+    const float v = std::strtof(begin, &end);
+    if (end == begin || !(v > 0.0f)) {
+        return 0.0f;
+    }
+    return v;
+}
+
+PcieLinkInfo LinuxFPGABus::evaluate_link(float speed_gts, uint32_t width, uint32_t expected_width,
+                                         bool allow_degraded) noexcept {
+    PcieLinkInfo info{};
+    info.speed_gts = speed_gts;
+    info.width = width;
+    info.expected_width = (expected_width == 1U || expected_width == 2U || expected_width == 4U)
+                              ? expected_width
+                              : PcieLinkContract::kDefaultLinkWidth;
+    info.valid = speed_gts > 0.0f && width > 0U;
+    // Small epsilon: sysfs reports "5.0" / "5"; never require anything above 5.0 GT/s.
+    info.gen2_ok = speed_gts >= (PcieLinkContract::kExpectedSpeedGts - 0.05f);
+    info.degraded = info.valid && (!info.gen2_ok || width < info.expected_width);
+    info.override_allowed = allow_degraded;
+    return info;
+}
+
+PcieLinkInfo LinuxFPGABus::read_sysfs_link_info(const std::string& pci_device_dir, uint32_t expected_width,
+                                                bool allow_degraded) {
+    std::string speed_text;
+    std::string width_text;
+    {
+        std::ifstream f(pci_device_dir + "/current_link_speed");
+        if (f) std::getline(f, speed_text);
+    }
+    {
+        std::ifstream f(pci_device_dir + "/current_link_width");
+        if (f) std::getline(f, width_text);
+    }
+    if (speed_text.empty() || width_text.empty()) {
+        return PcieLinkInfo{};
+    }
+    const uint32_t width = static_cast<uint32_t>(std::strtoul(width_text.c_str(), nullptr, 10));
+    PcieLinkInfo info = evaluate_link(parse_sysfs_link_speed(speed_text), width, expected_width, allow_degraded);
+
+    std::string max_speed_text;
+    std::string max_width_text;
+    {
+        std::ifstream f(pci_device_dir + "/max_link_speed");
+        if (f) std::getline(f, max_speed_text);
+    }
+    {
+        std::ifstream f(pci_device_dir + "/max_link_width");
+        if (f) std::getline(f, max_width_text);
+    }
+    info.max_speed_gts = parse_sysfs_link_speed(max_speed_text);
+    info.max_width = max_width_text.empty()
+                         ? 0U
+                         : static_cast<uint32_t>(std::strtoul(max_width_text.c_str(), nullptr, 10));
+    if (info.valid) {
+        info.source = "sysfs";
+    }
+    return info;
+}
+
+PcieLinkInfo LinuxFPGABus::get_pcie_link_info() {
+    uint32_t expected = PcieLinkContract::kDefaultLinkWidth;
+#ifdef __linux__
+    if (fd_ >= 0) {
+        struct surgical_fpga_link_info li{};
+        if (ioctl(fd_, SURGICAL_IOC_GET_LINK_INFO, &li) == 0) {
+            PcieLinkInfo info = evaluate_link(static_cast<float>(li.cur_speed_gts_x10) / 10.0f, li.cur_width,
+                                              li.expected_width, allow_degraded_link_);
+            info.max_speed_gts = static_cast<float>(li.max_speed_gts_x10) / 10.0f;
+            info.max_width = li.max_width;
+            info.emulated = li.emulated != 0U;
+            info.override_allowed = allow_degraded_link_ || li.override_allowed != 0U;
+            // Kernel verdict is authoritative for degradation (e.g. missing PCIe capability).
+            info.degraded = info.degraded || li.degraded != 0U;
+            info.source = "ioctl";
+            return info;
+        }
+    }
+
+    // Fallback: sysfs (older driver without SURGICAL_IOC_GET_LINK_INFO)
+    std::string pci_dir;
+    if (const char* bdf = std::getenv(kPciBdfEnv); bdf != nullptr && *bdf != '\0') {
+        pci_dir = std::string("/sys/bus/pci/devices/") + bdf;
+    } else {
+        const std::string_view path(dev_path_);
+        const size_t slash = path.find_last_of('/');
+        const std::string node(slash == std::string_view::npos ? path : path.substr(slash + 1));
+        pci_dir = "/sys/class/surgical_fpga/" + node + "/device";
+    }
+    return read_sysfs_link_info(pci_dir, expected, allow_degraded_link_);
+#else
+    PcieLinkInfo info{};
+    info.expected_width = expected;
+    info.override_allowed = allow_degraded_link_;
+    return info;
+#endif
+}
+
+bool LinuxFPGABus::validate_pcie_link() {
+    const PcieLinkInfo info = get_pcie_link_info();
+    if (!info.valid) {
+        if (fd_ >= 0) {
+            std::cerr << "[LinuxFPGABus] Warning: PCIe link state unavailable (no ioctl/sysfs); "
+                      << "cannot verify Gen2 5.0 GT/s contract" << std::endl;
+        }
+        return true;
+    }
+    if (info.speed_gts > PcieLinkContract::kExpectedSpeedGts + 0.05f) {
+        std::cerr << "[LinuxFPGABus] Warning: PCIe link at " << info.speed_gts
+                  << " GT/s exceeds the contracted Gen2 5.0 GT/s (Artix-7); continuing" << std::endl;
+    }
+    if (!info.degraded) {
+        return true;
+    }
+    std::cerr << "[LinuxFPGABus] Warning: DEGRADED PCIe link " << info.speed_gts << " GT/s x" << info.width
+              << " (expected 5.0 GT/s x" << info.expected_width << ")" << std::endl;
+    if (info.override_allowed) {
+        std::cerr << "[LinuxFPGABus] Warning: degraded-link override active (NOT for clinical use)" << std::endl;
+        return true;
+    }
+    return false;
+}
+
+uint64_t LinuxFPGABus::get_silicon_dna() {
+    if (!bar0_mmap_) {
+        return 0ULL;
+    }
+    const uint32_t lo = read_reg32(FPGARegisters::REG_SILICON_DNA_LO);
+    const uint32_t hi = read_reg32(FPGARegisters::REG_SILICON_DNA_HI);
+    return SiliconDna::decode(lo, hi);
+}
+
+bool LinuxFPGABus::silicon_dna_valid() {
+    if (!bar0_mmap_) {
+        return false;
+    }
+    const uint32_t hi = read_reg32(FPGARegisters::REG_SILICON_DNA_HI);
+    // [30:25] are reserved-zero: an all-ones read (PCIe completion timeout / surprise removal)
+    // must never be mistaken for a valid DNA.
+    constexpr uint32_t kReservedMask = 0x7E00'0000U;
+    return SiliconDna::is_valid(hi) && (hi & kReservedMask) == 0U;
 }
 
 } // namespace SurgicalCore::HAL

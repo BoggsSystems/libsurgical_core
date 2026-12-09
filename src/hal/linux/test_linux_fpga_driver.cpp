@@ -79,8 +79,29 @@ int main() {
     assert(bus.read_reg32(SURGICAL_REG_GALVO_QUEUE_HEAD) == 0);
     std::cout << "[PASS] Galvo command queue flushed successfully" << std::endl;
 
+    // Test 6: SC-200 REV 2.2 PCIe Gen2 link contract (5.0 GT/s, x1/x2/x4; never requires faster)
+    PcieLinkInfo link = bus.get_pcie_link_info();
+    std::cout << "[INFO] PCIe link (" << link.source << "): " << link.speed_gts << " GT/s x" << link.width
+              << " (expected 5.0 GT/s x" << link.expected_width << ")"
+              << (link.emulated ? " [emulated]" : "") << std::endl;
+    assert(link.valid);
+    assert(link.gen2_ok);
+    assert(!link.degraded || link.override_allowed);
+    std::cout << "[PASS] PCIe link meets Gen2 5.0 GT/s contract" << std::endl;
+
+    // Test 7: 57-bit DNA_PORT silicon identity (BAR0 0x08C / 0x090)
+    const uint64_t dna = bus.get_silicon_dna();
+    std::cout << "[INFO] Silicon DNA: 0x" << std::hex << dna << std::dec
+              << (bus.silicon_dna_valid() ? " (valid)" : " (INVALID)") << std::endl;
+    assert(bus.silicon_dna_valid());
+    assert((dna & ~SURGICAL_DNA_57_MASK) == 0ULL);
+    if (link.emulated) {
+        assert(dna == SURGICAL_DNA_SIMULATION_57);
+    }
+    std::cout << "[PASS] Silicon DNA valid (cross-check against Vivado HW Manager on Iron Bird)" << std::endl;
+
     std::cout << "============================================================" << std::endl;
-    std::cout << "  >>> ALL 5 LINUX KERNEL DRIVER TESTS PASSED 100% <<<       " << std::endl;
+    std::cout << "  >>> ALL 7 LINUX KERNEL DRIVER TESTS PASSED 100% <<<       " << std::endl;
     std::cout << "============================================================" << std::endl;
     return 0;
 }

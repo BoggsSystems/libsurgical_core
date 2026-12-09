@@ -3,6 +3,10 @@
 # Module:  Trenz Electronic TE0712-02-72I33-A (Xilinx Artix-7 XC7A100T-2FGG484I)
 # Carrier: Boggs Systems SC200-PCB-MEZZ-REV2
 # Top:     sc_artix7_pcie_top
+# PCIe:    SC-200 REV 2.2 - Gen2 ONLY (5.0 GT/s/lane, 8b/10b), x1/x2/x4 via PCIE_LINK_WIDTH
+#          (default x4), 100 MHz HCSL REFCLK on MGTREFCLK0_216. Never Gen3 (8.0 GT/s).
+# IRON-BIRD-VERIFY: GTP lane/REFCLK package pins against the TE0712-02 B2B schematic, and
+#          `lspci -vv` LnkSta "Speed 5GT/s, Width x4" on the Orin NX root port.
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
@@ -29,7 +33,8 @@ set_property -dict {PACKAGE_PIN G4 IOSTANDARD LVDS_25 DIFF_TERM TRUE} [get_ports
 create_clock -period 10.000 -name sys_clk_100m [get_ports sys_clk_100m_p]
 set_input_jitter sys_clk_100m 0.050
 
-# GTP Quad 216 100.000 MHz PCIe Gen2 x4 Reference Clock & PERST#
+# GTP Quad 216 100.000 MHz HCSL PCIe Gen2 Reference Clock (MGTREFCLK0, dedicated input,
+# no IOSTANDARD; AC-coupled HCSL from the carrier clock buffer) & PERST#
 set_property PACKAGE_PIN F6 [get_ports pcie_refclk_100m_p]
 set_property PACKAGE_PIN E6 [get_ports pcie_refclk_100m_n]
 create_clock -period 10.000 -name pcie_refclk_100m [get_ports pcie_refclk_100m_p]
@@ -37,36 +42,39 @@ create_clock -period 10.000 -name pcie_refclk_100m [get_ports pcie_refclk_100m_p
 set_property -dict {PACKAGE_PIN AB7 IOSTANDARD LVCMOS33 PULLUP TRUE} [get_ports pcie_perst_n]
 set_false_path -from [get_ports pcie_perst_n]
 
-# GTP Quad 216 PCIe Gen2 x4 Differential Transceiver Lanes (XC7A100T-FGG484)
+# GTP Quad 216 PCIe Gen2 Differential Transceiver Lanes (XC7A100T-FGG484)
+# Lane 0 is always present; lanes 1..3 exist only for PCIE_LINK_WIDTH = 2 / 4, hence -quiet.
 set_property PACKAGE_PIN B8  [get_ports {pcie_rx_p[0]}]
 set_property PACKAGE_PIN A8  [get_ports {pcie_rx_n[0]}]
 set_property PACKAGE_PIN B4  [get_ports {pcie_tx_p[0]}]
 set_property PACKAGE_PIN A4  [get_ports {pcie_tx_n[0]}]
 
-set_property PACKAGE_PIN D11 [get_ports {pcie_rx_p[1]}]
-set_property PACKAGE_PIN C11 [get_ports {pcie_rx_n[1]}]
-set_property PACKAGE_PIN D5  [get_ports {pcie_tx_p[1]}]
-set_property PACKAGE_PIN C5  [get_ports {pcie_tx_n[1]}]
+set_property -quiet PACKAGE_PIN D11 [get_ports -quiet {pcie_rx_p[1]}]
+set_property -quiet PACKAGE_PIN C11 [get_ports -quiet {pcie_rx_n[1]}]
+set_property -quiet PACKAGE_PIN D5  [get_ports -quiet {pcie_tx_p[1]}]
+set_property -quiet PACKAGE_PIN C5  [get_ports -quiet {pcie_tx_n[1]}]
 
-set_property PACKAGE_PIN B10 [get_ports {pcie_rx_p[2]}]
-set_property PACKAGE_PIN A10 [get_ports {pcie_rx_n[2]}]
-set_property PACKAGE_PIN B6  [get_ports {pcie_tx_p[2]}]
-set_property PACKAGE_PIN A6  [get_ports {pcie_tx_n[2]}]
+set_property -quiet PACKAGE_PIN B10 [get_ports -quiet {pcie_rx_p[2]}]
+set_property -quiet PACKAGE_PIN A10 [get_ports -quiet {pcie_rx_n[2]}]
+set_property -quiet PACKAGE_PIN B6  [get_ports -quiet {pcie_tx_p[2]}]
+set_property -quiet PACKAGE_PIN A6  [get_ports -quiet {pcie_tx_n[2]}]
 
-set_property PACKAGE_PIN D9  [get_ports {pcie_rx_p[3]}]
-set_property PACKAGE_PIN C9  [get_ports {pcie_rx_n[3]}]
-set_property PACKAGE_PIN D7  [get_ports {pcie_tx_p[3]}]
-set_property PACKAGE_PIN C7  [get_ports {pcie_tx_n[3]}]
+set_property -quiet PACKAGE_PIN D9  [get_ports -quiet {pcie_rx_p[3]}]
+set_property -quiet PACKAGE_PIN C9  [get_ports -quiet {pcie_rx_n[3]}]
+set_property -quiet PACKAGE_PIN D7  [get_ports -quiet {pcie_tx_p[3]}]
+set_property -quiet PACKAGE_PIN C7  [get_ports -quiet {pcie_tx_n[3]}]
 
 # ------------------------------------------------------------------------------
-# 3. Dual-Clock CDC Timing Constraints (125 MHz pcie_user_clk <-> 100 MHz sys_clk)
+# 3. Dual-Clock CDC Timing Constraints (pcie_user_clk <-> 100 MHz sys_clk)
 # ------------------------------------------------------------------------------
-# Bound Gray-coded req/ack pointers, stable CDC payload bus, and <10 ns SAF-01 MSI path
-set_max_delay -datapath_only 8.000 \
+# pcie_user_clk = 125 MHz (x1/x2 Gen2) or 250 MHz (x4 Gen2, 64-bit interface per PG054).
+# Bound Gray-coded req/ack pointers, the handshake-stable CDC payload bus and the SAF-01
+# MSI fault synchronizer to one period of the fastest clock (4.0 ns) for every link width.
+set_max_delay -datapath_only 4.000 \
     -from [get_clocks -of_objects [get_pins u_pcie_ep/user_clk_out]] \
     -to   [get_clocks sys_clk_100m]
 
-set_max_delay -datapath_only 7.500 \
+set_max_delay -datapath_only 4.000 \
     -from [get_clocks sys_clk_100m] \
     -to   [get_clocks -of_objects [get_pins u_pcie_ep/user_clk_out]]
 

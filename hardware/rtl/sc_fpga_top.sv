@@ -96,7 +96,11 @@ module sc_fpga_top
     output logic        fluidics_pwm_pin_c_o,
 
     // Interrupt / Fault Status Output (for PCIe MSI Bridge)
-    output logic        saf01_fault_latched_o
+    output logic        saf01_fault_latched_o,
+
+    // Per-PHY frame dispatch strobes: 1-cycle pulse when a FIFO frame is launched into PHY[i].
+    // Routed to the carrier debug header / ILA and to the Verilator host harness dispatch counters.
+    output logic [5:0]  phy_dispatch_strobe_o
 );
 
     logic             arm_req;
@@ -177,10 +181,42 @@ module sc_fpga_top
 
     logic [31:0]      energy_delivered_uj;
     logic [31:0]      vaporized_voxels;
+    logic [56:0]      silicon_dna;
+    logic             silicon_dna_valid;
 
     assign any_actuation_active  = laser_gate_o || hifu_rf_gate_o || ire_hv_pulse_o ||
                                    piezo_gate_o || fluidics_gate_o;
     assign saf01_fault_latched_o = !interlock_ok;
+
+    // -------------------------------------------------------------------------
+    // BAR0 ingress safety gating (defense-in-depth ahead of the pop-side checks)
+    //   - Even-parity verification on the 64-bit BAR0 FIFO commit (REG_FIFO_PUSH_HI):
+    //     a corrupted word never enters the real-time FIFO and trips SAF-01 in 1 clk.
+    //   - FIFO commits are rejected while SAF-01 is not OK (no post-trip frames).
+    //   - The FIFO is flushed while SAF-01 is tripped so no stale actuation frame can
+    //     survive a fault and fire after the interlock is re-armed.
+    // -------------------------------------------------------------------------
+    logic ingress_parity_err;
+    logic fifo_push_gated;
+    logic fifo_flush_eff;
+    logic saf_frame_parity_err;
+
+    assign ingress_parity_err   = fifo_push_valid && parity_check_en && ((^fifo_push_data) != 1'b0);
+    assign fifo_push_gated      = fifo_push_valid && interlock_ok && !ingress_parity_err;
+    assign fifo_flush_eff       = fifo_flush || !interlock_ok;
+    assign saf_frame_parity_err = frame_parity_err || ingress_parity_err;
+
+    // Per-PHY dispatch strobes (mirrors sc_actuator_demux launch qualification)
+    for (genvar gi = 0; gi < 6; gi++) begin : g_dispatch_strobe
+        always_ff @(posedge clk or negedge rst_n) begin
+            if (!rst_n) begin
+                phy_dispatch_strobe_o[gi] <= 1'b0;
+            end else begin
+                phy_dispatch_strobe_o[gi] <= fifo_pop_ready && !frame_parity_err && interlock_ok && arm_req &&
+                                             active_phy_mask[gi] && (fifo_pop_data[56:53] == gi[3:0]);
+            end
+        end
+    end
 
     sc_reg_axi_lite u_reg_axi (
         .clk                   (clk),
@@ -232,7 +268,17 @@ module sc_fpga_top
         .crater_depth_um_i     (32'd0),
         .energy_delivered_uj_i (energy_delivered_uj),
         .vaporized_voxels_i    (vaporized_voxels),
-        .fault_clk_delta_i     (fault_clk_delta)
+        .fault_clk_delta_i     (fault_clk_delta),
+        .silicon_dna_i         (silicon_dna),
+        .silicon_dna_valid_i   (silicon_dna_valid)
+    );
+
+    // SC-200 REV 2.2: 57-bit Xilinx 7-Series DNA_PORT readout (sim constant under VERILATOR/SIMULATION)
+    sc_dna_port_reader u_dna_port_reader (
+        .clk         (clk),
+        .rst_n       (rst_n),
+        .dna_val_o   (silicon_dna),
+        .dna_valid_o (silicon_dna_valid)
     );
 
     sc_galvo_fifo #(
@@ -241,8 +287,8 @@ module sc_fpga_top
     ) u_fifo (
         .clk          (clk),
         .rst_n        (rst_n),
-        .flush_i      (fifo_flush),
-        .push_valid_i (fifo_push_valid),
+        .flush_i      (fifo_flush_eff),
+        .push_valid_i (fifo_push_gated),
         .push_data_i  (fifo_push_data),
         .push_ready_o (fifo_push_ready),
         .pop_ready_i  (fifo_pop_ready),
@@ -435,7 +481,7 @@ module sc_fpga_top
         .shutter_closed_sensor_i (shutter_closed_sensor_i),
         .min_sdf_um_i            (min_sdf_um),
         .safety_floor_um_i       (safety_floor_um),
-        .frame_parity_err_i      (frame_parity_err),
+        .frame_parity_err_i      (saf_frame_parity_err),
         .fifo_underrun_err_i     (fifo_underrun_err),
         .ecg_window_err_i        (ecg_window_err),
         .interlock_ok_o          (interlock_ok),

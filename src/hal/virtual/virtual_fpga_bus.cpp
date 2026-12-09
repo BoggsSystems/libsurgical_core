@@ -31,6 +31,12 @@ VirtualFPGABus::VirtualFPGABus(uint32_t watchdog_timeout_ms)
     registers_[FPGARegisters::REG_FAULT_CLK_DELTA >> 2].store(0, std::memory_order_relaxed);
     registers_[FPGARegisters::REG_STATUS_FLAGS >> 2].store(0x0000000DU, std::memory_order_relaxed); // Ready + InterlockOK + Empty
 
+    // SC-200 REV 2.2: 57-bit DNA_PORT identity (deterministic simulation value, dna_valid = 1)
+    registers_[FPGARegisters::REG_SILICON_DNA_LO >> 2].store(
+        SiliconDna::encode_lo(SiliconDna::kSimulationDna57), std::memory_order_relaxed);
+    registers_[FPGARegisters::REG_SILICON_DNA_HI >> 2].store(
+        SiliconDna::encode_hi(SiliconDna::kSimulationDna57, true), std::memory_order_relaxed);
+
     for (auto& cnt : phy_frames_dispatched_) {
         cnt.store(0, std::memory_order_relaxed);
     }
@@ -65,6 +71,11 @@ uint32_t VirtualFPGABus::read_reg32(uint32_t offset) {
 void VirtualFPGABus::write_reg32(uint32_t offset, uint32_t value) {
     const size_t idx = offset >> 2;
     if (idx >= RegisterCount) return;
+
+    // Read-only silicon identity registers (DNA_PORT) ignore host writes, matching the RTL
+    if (offset == FPGARegisters::REG_SILICON_DNA_LO || offset == FPGARegisters::REG_SILICON_DNA_HI) {
+        return;
+    }
 
     // Handle special register side effects
     if (offset == FPGARegisters::REG_WATCHDOG_HEARTBEAT) {

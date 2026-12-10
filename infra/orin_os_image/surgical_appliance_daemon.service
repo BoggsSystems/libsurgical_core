@@ -4,6 +4,8 @@ Documentation=file:///usr/share/doc/surgical_core/IEC_62304_CLASS_C_SOFTWARE_ARC
 After=network-online.target tee-supplicant.service dev-surgical_fpga0.device
 Wants=network-online.target tee-supplicant.service
 Requires=dev-surgical_fpga0.device
+StartLimitIntervalSec=30
+StartLimitBurst=5
 
 [Service]
 Type=notify
@@ -24,8 +26,6 @@ CPUAccounting=yes
 WatchdogSec=2s
 Restart=on-failure
 RestartSec=1s
-StartLimitIntervalSec=30
-StartLimitBurst=5
 
 # Strict privilege & filesystem containment
 NoNewPrivileges=yes

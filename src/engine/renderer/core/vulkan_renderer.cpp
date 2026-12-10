@@ -583,6 +583,7 @@ bool VulkanRenderer::initialize_vulkan_backend() {
 
     auto ctx = std::make_unique<VulkanContext>();
 
+#if defined(__APPLE__) && defined(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)
     uint32_t inst_ext_count = 0;
     vkEnumerateInstanceExtensionProperties(nullptr, &inst_ext_count, nullptr);
     std::vector<VkExtensionProperties> inst_exts(inst_ext_count);
@@ -597,6 +598,7 @@ bool VulkanRenderer::initialize_vulkan_backend() {
             break;
         }
     }
+#endif
 
     VkApplicationInfo app_info{};
     app_info.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -610,13 +612,11 @@ bool VulkanRenderer::initialize_vulkan_backend() {
     VkInstanceCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
     ici.pApplicationInfo = &app_info;
-#if defined(__APPLE__)
+#if defined(__APPLE__) && defined(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)
     if (has_portability_enum) {
         enabled_inst_exts.push_back(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME);
         ici.flags |= VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
     }
-#else
-    (void)has_portability_enum;
 #endif
     ici.enabledExtensionCount = static_cast<uint32_t>(enabled_inst_exts.size());
     ici.ppEnabledExtensionNames = enabled_inst_exts.empty() ? nullptr : enabled_inst_exts.data();

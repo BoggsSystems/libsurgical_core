@@ -10,17 +10,17 @@
 
 ## 0. Pre-Bring-Up Prerequisites & Known Gaps
 
-- [ ] **IB-001 (`IRON-BIRD-VERIFY`) — Stage-8A PCIe Top Wrapper for `sc_fpga_diag_fat.sv`:**  
-  `hardware/rtl/sc_fpga_diag_fat.sv` currently exposes the AXI4-Lite slave (`s_axi_*`) directly for Verilator (`FpgaDiagFatVerilatorTestSuite`) and Icarus (`FpgaDiagFatRtlTestSuite`) verification. Before generating the physical Stage-8A `sc200-fat-diag.bit` bitstream for Vivado, wrap `sc_fpga_diag_fat` with `pcie_7x_0` + `sc_pcie_axi_bridge` (mirroring `hardware/rtl/sc_artix7_pcie_top.sv` without clinical DSP/trajectory RTL) and synthesize with `SC200_PCIE_LINK_WIDTH=4` (or `1`/`2`).
+- [x] **IB-001 (`CLEARED` — Pre-Hardware Vivado Build) — Stage-8A PCIe Top Wrapper for `sc_fpga_diag_fat.sv`:**  
+  Wrapped `sc_fpga_diag_fat.sv` in [`sc_artix7_diag_pcie_top.sv`](file:///Users/jeffboggs/libsurgical_core/hardware/rtl/sc_artix7_diag_pcie_top.sv) (`pcie_7x_0` Gen2 + `sc_pcie_axi_bridge`, zero clinical DSP/trajectory/SDF RTL) with [`sc200_diag_te0712_xc7a100t.xdc`](file:///Users/jeffboggs/libsurgical_core/hardware/constraints/sc200_diag_te0712_xc7a100t.xdc) and [`build_sc200_diag_bitstream.tcl`](file:///Users/jeffboggs/libsurgical_core/hardware/vivado/build_sc200_diag_bitstream.tcl). Built in Vivado `2026.2` (`sc200_fat_diag.bit` + `.mcs`, `WNS = +5.882 ns`, `WHS = +0.130 ns`, `0` DRC errors, `0` failing endpoints; `sc200_fat_diag.bit` SHA-256: `7a1adf67dcfc0c7950c77bd16e3963e030e757c951f7d0f1c95279aba4bd45d2`).
 - [ ] **IB-002 (`IRON-BIRD-VERIFY`) — Carrier Pinout & Clock Audit:**  
-  Verify GTP Quad 216 transceiver pins (`pcie_rx_p/n[0..3]`, `pcie_tx_p/n[0..3]`), `pcie_refclk_100m_p/n` (`F6`/`E6`), `pcie_perst_n` (`AB7`), and `sys_clk_100m_p/n` (`H4`/`G4`) in [`sc200_te0712_xc7a100t.xdc`](file:///Users/jeffboggs/libsurgical_core/hardware/constraints/sc200_te0712_xc7a100t.xdc) against the physical `TE0712-02` B2B + `SC200-PCB-MEZZ-REV2` schematic. Confirm `100.000 MHz HCSL` clock amplitude/termination on the carrier clock buffer via oscilloscope.
+  Verify GTP Quad 216 transceiver pins (`pcie_rx_p/n[0..3]`, `pcie_tx_p/n[0..3]`), `pcie_refclk_100m_p/n` (`F6`/`E6`), `pcie_perst_n` (`AB7`), and `sys_clk_100m_p/n` (`J19`/`H19`) in [`sc200_te0712_xc7a100t.xdc`](file:///Users/jeffboggs/libsurgical_core/hardware/constraints/sc200_te0712_xc7a100t.xdc) against the physical `TE0712-02` B2B + `SC200-PCB-MEZZ-REV2` schematic. Confirm `100.000 MHz HCSL` clock amplitude/termination on the carrier clock buffer via oscilloscope.
 
 ---
 
 ## 1. Artix-7 (`XC7A100T-2FGG484I`) Vivado P&R, PCIe Gen2 & `DNA_PORT`
 
-- [ ] **IB-010 (`IRON-BIRD-VERIFY`) — Vivado Batch Bitstream & Timing Closure:**  
-  Run non-interactive synthesis and P&R on a Linux Vivado workstation (note: [`build_sc200_bitstream.tcl`](file:///Users/jeffboggs/libsurgical_core/hardware/vivado/build_sc200_bitstream.tcl) strictly excludes `pcie_7x_0_sim_stub.sv` and instantiates the real `pcie_7x_0` IP):
+- [x] **IB-010 (`CLEARED` — Pre-Hardware Vivado Build) — Vivado Batch Bitstream & Timing Closure:**  
+  Clinical bitstream built non-interactively in Vivado `2026.2` via [`build_sc200_bitstream.tcl`](file:///Users/jeffboggs/libsurgical_core/hardware/vivado/build_sc200_bitstream.tcl) (`pcie_7x_0_sim_stub.sv` excluded, real `pcie_7x_0` IP instantiated): `sc200_te0712_xc7a100t.bit` + `.mcs`, `WNS = +5.770 ns`, `WHS = +0.159 ns`, `WPWS = +4.146 ns`, `0` failing endpoints out of `477`, `0` DRC errors.
   ```bash
   SC200_PCIE_LINK_WIDTH=4 vivado -mode batch -source hardware/vivado/build_sc200_bitstream.tcl
   ```
@@ -151,8 +151,10 @@
 
 | Gate ID | Subsystem | Owner | Measured Value / Evidence | Pass / Fail | Sign-Off & Date |
 |---|---|---|---|---|---|
-| `IB-001..002` | Stage-8A Diag Wrapper & Carrier Pins | Hardware / RTL | | | |
-| `IB-010..013` | Vivado Gen2 Timing, `lspci`, `surgical_fpga.ko`, `DNA_PORT` | RTL / HAL | | | |
+| `IB-001` | Stage-8A Diag Wrapper & Bitstream | Hardware / RTL | `sc200_fat_diag.bit` (`WNS +5.882 ns`, `WHS +0.130 ns`, `0` DRC) | PASS | Pre-Hardware Vivado `2026.2` |
+| `IB-002` | Carrier Pins & `100 MHz HCSL` Clock | Hardware / RTL | | | |
+| `IB-010` | Clinical Vivado Gen2 Timing & Bitstream | RTL / HAL | `sc200_te0712_xc7a100t.bit` (`WNS +5.770 ns`, `WHS +0.159 ns`) | PASS | Pre-Hardware Vivado `2026.2` |
+| `IB-011..013` | `lspci`, `surgical_fpga.ko`, `DNA_PORT` | RTL / HAL | | | |
 | `IB-020..023` | `PREEMPT_RT`, 24h `cyclictest`, `LUKS2`/OP-TEE, A/B OTA | OS / Security | | | |
 | `IB-030..031` | Cleanroom `sc200-fat-diag.img` & Live `FAT-27` SCPI `<2.0 µs` | Mfg / QA | | | |
 | `IB-040` | Raw `AF_PACKET` `CiA 402` + `DC SYNC0` + SDF Virtual Fixtures | Robotics | | | |

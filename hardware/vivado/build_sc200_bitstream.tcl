@@ -70,7 +70,7 @@ set_property -dict [list \
     CONFIG.Bar0_Size                         {4} \
     CONFIG.MSI_Enabled                       {true} \
     CONFIG.Multiple_Message_Capable          {1_vector} \
-    CONFIG.Legacy_Interrupt                  {NONE} \
+    CONFIG.shared_logic_in_core              {true} \
 ] [get_ips pcie_7x_0]
 
 generate_target {synthesis} [get_ips pcie_7x_0]

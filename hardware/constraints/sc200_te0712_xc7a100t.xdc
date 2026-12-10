@@ -27,9 +27,9 @@ set_property BITSTREAM.ENCRYPTION.ENCRYPT NO [current_design]
 # ------------------------------------------------------------------------------
 # 2. Primary Clocks (100 MHz Real-Time System Clock & 100 MHz PCIe MGT RefClk)
 # ------------------------------------------------------------------------------
-# Bank 15 (2.5V VCCO) 100.000 MHz Low-Jitter LVDS Oscillator on TE0712 B2B
-set_property -dict {PACKAGE_PIN H4 IOSTANDARD LVDS_25 DIFF_TERM TRUE} [get_ports sys_clk_100m_p]
-set_property -dict {PACKAGE_PIN G4 IOSTANDARD LVDS_25 DIFF_TERM TRUE} [get_ports sys_clk_100m_n]
+# Bank 15 (2.5V VCCO) 100.000 MHz Low-Jitter LVDS Oscillator on TE0712 B2B (MRCC pair)
+set_property -dict {PACKAGE_PIN J19 IOSTANDARD LVDS_25 DIFF_TERM TRUE} [get_ports sys_clk_100m_p]
+set_property -dict {PACKAGE_PIN H19 IOSTANDARD LVDS_25 DIFF_TERM TRUE} [get_ports sys_clk_100m_n]
 create_clock -period 10.000 -name sys_clk_100m [get_ports sys_clk_100m_p]
 set_input_jitter sys_clk_100m 0.050
 
@@ -81,16 +81,16 @@ set_max_delay -datapath_only 4.000 \
 # ------------------------------------------------------------------------------
 # 4. PHY 0: Differential LVDS_25 XY2-100 Galvo Bus (Bank 15, VCCO = 2.5V)
 # ------------------------------------------------------------------------------
-set_property -dict {PACKAGE_PIN J4  IOSTANDARD LVDS_25} [get_ports xy2_sendclk_p]
-set_property -dict {PACKAGE_PIN H3  IOSTANDARD LVDS_25} [get_ports xy2_sendclk_n]
-set_property -dict {PACKAGE_PIN K2  IOSTANDARD LVDS_25} [get_ports xy2_sync_p]
-set_property -dict {PACKAGE_PIN J2  IOSTANDARD LVDS_25} [get_ports xy2_sync_n]
-set_property -dict {PACKAGE_PIN L3  IOSTANDARD LVDS_25} [get_ports xy2_chx_p]
-set_property -dict {PACKAGE_PIN K3  IOSTANDARD LVDS_25} [get_ports xy2_chx_n]
-set_property -dict {PACKAGE_PIN M2  IOSTANDARD LVDS_25} [get_ports xy2_chy_p]
-set_property -dict {PACKAGE_PIN L2  IOSTANDARD LVDS_25} [get_ports xy2_chy_n]
-set_property -dict {PACKAGE_PIN K4  IOSTANDARD LVDS_25 DIFF_TERM TRUE} [get_ports xy2_status_rx_p]
-set_property -dict {PACKAGE_PIN J5  IOSTANDARD LVDS_25 DIFF_TERM TRUE} [get_ports xy2_status_rx_n]
+set_property -dict {PACKAGE_PIN H13 IOSTANDARD LVDS_25} [get_ports xy2_sendclk_p]
+set_property -dict {PACKAGE_PIN G13 IOSTANDARD LVDS_25} [get_ports xy2_sendclk_n]
+set_property -dict {PACKAGE_PIN G15 IOSTANDARD LVDS_25} [get_ports xy2_sync_p]
+set_property -dict {PACKAGE_PIN G16 IOSTANDARD LVDS_25} [get_ports xy2_sync_n]
+set_property -dict {PACKAGE_PIN J14 IOSTANDARD LVDS_25} [get_ports xy2_chx_p]
+set_property -dict {PACKAGE_PIN H14 IOSTANDARD LVDS_25} [get_ports xy2_chx_n]
+set_property -dict {PACKAGE_PIN G17 IOSTANDARD LVDS_25} [get_ports xy2_chy_p]
+set_property -dict {PACKAGE_PIN G18 IOSTANDARD LVDS_25} [get_ports xy2_chy_n]
+set_property -dict {PACKAGE_PIN J15 IOSTANDARD LVDS_25 DIFF_TERM TRUE} [get_ports xy2_status_rx_p]
+set_property -dict {PACKAGE_PIN H15 IOSTANDARD LVDS_25 DIFF_TERM TRUE} [get_ports xy2_status_rx_n]
 
 # ------------------------------------------------------------------------------
 # 5. Zone-A Hardware Safety Interlock Inputs (Bank 34, VCCO = 3.3V LVCMOS33)
@@ -139,4 +139,4 @@ set_property -dict {PACKAGE_PIN U15 IOSTANDARD LVCMOS33 SLEW FAST DRIVE 8}  [get
 set_property -dict {PACKAGE_PIN V15 IOSTANDARD LVCMOS33 SLEW FAST DRIVE 8}  [get_ports fluidics_pwm_pin_c_o]
 
 set_property -dict {PACKAGE_PIN U16 IOSTANDARD LVCMOS33 SLEW SLOW DRIVE 8}  [get_ports led_pcie_link_up_o]
-set_property -dict {PACKAGE_PIN V16 IOSTANDARD LVCMOS33 SLEW SLOW DRIVE 8}  [get_ports led_saf01_fault_o]
+set_property -dict {PACKAGE_PIN P20 IOSTANDARD LVCMOS33 SLEW SLOW DRIVE 8}  [get_ports led_saf01_fault_o]

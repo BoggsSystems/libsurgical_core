@@ -12,6 +12,7 @@ src/clinical_core/target/
 
 # RTL & simulation outputs / test datasets
 sim_output/
+hardware/vivado/out_sc200*/
 data/
 Testing/
 *.vvp

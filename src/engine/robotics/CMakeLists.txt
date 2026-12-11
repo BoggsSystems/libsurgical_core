@@ -17,3 +17,24 @@ target_link_libraries(surgical_robotics PUBLIC
     surgical_hal
     surgical_registration
 )
+
+target_sources(surgical_robotics PRIVATE
+    adapters/dvrk_crtk_driver.cpp
+)
+
+find_package(rclcpp QUIET)
+find_package(geometry_msgs QUIET)
+find_package(sensor_msgs QUIET)
+find_package(std_msgs QUIET)
+if(rclcpp_FOUND AND geometry_msgs_FOUND AND sensor_msgs_FOUND AND std_msgs_FOUND)
+    message(STATUS "ROS 2 (rclcpp) found: enabling SURGICAL_CORE_HAS_ROS2 CRTK transport.")
+    target_compile_definitions(surgical_robotics PUBLIC SURGICAL_CORE_HAS_ROS2=1)
+    target_link_libraries(surgical_robotics PUBLIC
+        rclcpp::rclcpp
+        ${geometry_msgs_TARGETS}
+        ${sensor_msgs_TARGETS}
+        ${std_msgs_TARGETS}
+    )
+else()
+    message(STATUS "ROS 2 (rclcpp) not found: building dVRK CRTK with zero-dependency UdpJsonCrtkTransport.")
+endif()

@@ -331,3 +331,10 @@ target_compile_definitions(test_lab_imaging_sdk_adapters PRIVATE
     MOCK_VERASONICS_PATH="$<TARGET_FILE:mock_verasonics_sdk>"
 )
 add_test(NAME LabImagingSdkAdaptersTestSuite COMMAND test_lab_imaging_sdk_adapters)
+
+add_executable(test_lab_dvrk_crtk_adapter test_lab_dvrk_crtk_adapter.cpp)
+target_link_libraries(test_lab_dvrk_crtk_adapter PRIVATE
+    surgical_robotics
+    surgical_hal
+)
+add_test(NAME LabDvrkCrtkAdapterTestSuite COMMAND test_lab_dvrk_crtk_adapter)

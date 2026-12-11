@@ -22,6 +22,7 @@ set(_SC_C_API_PRIVATE_INCLUDES
 
 set(_SC_C_API_CORE_DEPS
     surgical_ablation
+    surgical_robotics
     surgical_registration
     surgical_ai
     surgical_safety

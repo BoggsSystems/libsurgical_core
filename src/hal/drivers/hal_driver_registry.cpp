@@ -1,6 +1,9 @@
 #include "hal_driver_registry.hpp"
 #include "physical_sensor_drivers.hpp"
 #include "multimodal_sensor_twins.hpp"
+#include "lab_adapters/openigtlink_driver.hpp"
+#include "lab_adapters/thorlabs_oct_driver.hpp"
+#include "lab_adapters/verasonics_us_driver.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -306,6 +309,20 @@ void HalDriverRegistry::register_builtin_hal_drivers() {
     });
     sensor_factories_.emplace("force_bio_telemetry", [](const std::string&) {
         return std::make_shared<ForceEcgTelemetryTwin>();
+    });
+
+    sensor_factories_.emplace("openigtlink_client", [](const std::string& json_cfg) -> std::shared_ptr<ISensorDriver> {
+        return create_openigtlink_client_from_json(json_cfg);
+    });
+    sensor_factories_.emplace("thorlabs_oct", [](const std::string& json_cfg) -> std::shared_ptr<ISensorDriver> {
+        return create_thorlabs_oct_from_json(json_cfg);
+    });
+    sensor_factories_.emplace("verasonics_us", [](const std::string& json_cfg) -> std::shared_ptr<ISensorDriver> {
+        return create_verasonics_us_from_json(json_cfg);
+    });
+
+    sink_factories_.emplace("openigtlink_server", [](const std::string& json_cfg) -> std::shared_ptr<ITelemetrySink> {
+        return create_openigtlink_server_from_json(json_cfg);
     });
 }
 

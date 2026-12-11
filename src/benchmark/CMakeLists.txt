@@ -17,6 +17,7 @@ target_compile_definitions(surgical_benchmark PRIVATE
 )
 
 target_include_directories(surgical_benchmark PUBLIC
+    ${SURGICAL_CORE_ROOT_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${CMAKE_CURRENT_SOURCE_DIR}/core
     ${CMAKE_CURRENT_SOURCE_DIR}/../hal/include
@@ -50,6 +51,7 @@ target_link_libraries(surgical_benchmark PUBLIC
     surgical_renderer
     surgical_reconstruction
     surgical_hal
+    surgical_robotics
 )
 
 # Standalone Benchmark CLI Executable
@@ -65,4 +67,5 @@ target_link_libraries(surgical_benchmark_cli PRIVATE
     surgical_renderer
     surgical_reconstruction
     surgical_hal
+    surgical_robotics
 )

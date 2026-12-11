@@ -13,6 +13,8 @@ install(
     FILES
         "${SURGICAL_CORE_ROOT_DIR}/src/hal/include/sensor_driver_interface.hpp"
         "${SURGICAL_CORE_ROOT_DIR}/src/hal/include/physical_sensor_drivers.hpp"
+        "${SURGICAL_CORE_ROOT_DIR}/src/hal/include/telemetry_sink_interface.hpp"
+        "${SURGICAL_CORE_ROOT_DIR}/src/hal/include/hal_driver_registry.hpp"
         "${SURGICAL_CORE_ROOT_DIR}/src/hal/include/actuator_driver_interface.hpp"
         "${SURGICAL_CORE_ROOT_DIR}/src/hal/include/fpga_bus_interface.hpp"
         "${SURGICAL_CORE_ROOT_DIR}/src/hal/virtual/lockfree_ring_buffer.hpp"
@@ -27,9 +29,20 @@ install(
     DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/surgical_core/detail"
 )
 
+install(
+    FILES
+        "${SURGICAL_CORE_ROOT_DIR}/src/hal/include/lab_adapters/openigtlink_driver.hpp"
+        "${SURGICAL_CORE_ROOT_DIR}/src/hal/include/lab_adapters/openigtlink_simulator.hpp"
+        "${SURGICAL_CORE_ROOT_DIR}/src/hal/include/lab_adapters/thorlabs_oct_driver.hpp"
+        "${SURGICAL_CORE_ROOT_DIR}/src/hal/include/lab_adapters/verasonics_us_driver.hpp"
+    DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/surgical_core/detail/lab_adapters"
+)
+
 # 3. Install Static Libraries & Executables / Bundles
 set(_SC_CANDIDATE_TARGETS
     surgical_hal
+    surgical_registration
+    surgical_robotics
     surgical_reconstruction
     surgical_sim_core
     surgical_ai

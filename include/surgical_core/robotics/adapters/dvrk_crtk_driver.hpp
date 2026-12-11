@@ -269,6 +269,8 @@ private:
     std::shared_ptr<ICrtkTransport> transport_;
     bool connected_{false};
     bool faulted_{false};
+    bool clear_fault_pending_{false};
+    uint64_t clear_fault_grace_until_ns_{0};
     bool has_state_packet_{false};
     bool hold_latched_{false};
     bool active_commanding_{false};

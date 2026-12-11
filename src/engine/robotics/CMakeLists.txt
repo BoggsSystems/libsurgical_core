@@ -22,6 +22,7 @@ target_sources(surgical_robotics PRIVATE
     adapters/dvrk_crtk_driver.cpp
     adapters/kuka_fri_udp_driver.cpp
     adapters/franka_fci_udp_driver.cpp
+    lab_robot_arm_adapters.cpp
 )
 
 find_package(rclcpp QUIET)

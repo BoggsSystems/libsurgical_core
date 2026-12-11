@@ -9,6 +9,7 @@
 #include "segmentation_types.hpp"
 #include "spatial_registration_engine.hpp"
 #include "svo_volume.hpp"
+#include "surgical_core/robotics/lab_robot_arm_adapters.hpp"
 
 #ifdef SURGICAL_CORE_HAS_VERILATOR
 #include "verilator_fpga_bus.hpp"
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -390,6 +392,48 @@ std::string resolve_onnx_disk_path(const std::string& onnx_uri) {
     return onnx_uri;
 }
 
+std::string serialize_json_node(const JsonNode& node) {
+    switch (node.kind) {
+        case JsonNode::Kind::Null: return "null";
+        case JsonNode::Kind::Bool: return node.bool_val ? "true" : "false";
+        case JsonNode::Kind::Number: {
+            char buf[64]{};
+            std::snprintf(buf, sizeof(buf), "%.9g", node.num_val);
+            return std::string(buf);
+        }
+        case JsonNode::Kind::String: {
+            std::string out = "\"";
+            for (char c : node.str_val) {
+                if (c == '"' || c == '\\') out.push_back('\\');
+                out.push_back(c);
+            }
+            out.push_back('"');
+            return out;
+        }
+        case JsonNode::Kind::Array: {
+            std::string out = "[";
+            for (size_t i = 0; i < node.arr_val.size(); ++i) {
+                if (i > 0U) out.push_back(',');
+                out += serialize_json_node(node.arr_val[i]);
+            }
+            out.push_back(']');
+            return out;
+        }
+        case JsonNode::Kind::Object: {
+            std::string out = "{";
+            bool first = true;
+            for (const auto& [k, v] : node.obj_val) {
+                if (!first) out.push_back(',');
+                first = false;
+                out += "\"" + k + "\":" + serialize_json_node(v);
+            }
+            out.push_back('}');
+            return out;
+        }
+    }
+    return "{}";
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -433,22 +477,35 @@ struct ProcedureProfileRunner::Impl {
     double   last_pacer_sync_ms{0.0};
     uint64_t rtl_clk_tick{0ULL};
     uint32_t loop_seq{0U};
+
+    // External 6/7-DoF Robot Arm & Real-Time Telemetry Out Sinks
+    std::shared_ptr<Robotics::IRobotArmDriver>     robot_arm_driver{};
+    bool                                           robot_arm_attached{false};
+    std::vector<std::shared_ptr<HAL::ITelemetrySink>> telemetry_sinks{};
+    Robotics::RobotArmCommand                      arm_cmd_scratch{};
+    Robotics::RobotArmState                        arm_state_scratch{};
+    HAL::TelemetryTransformPacket                  telem_transform_scratch{};
+    HAL::TelemetryStatusPacket                     telem_status_scratch{};
+    HAL::TelemetryImageSlicePacket                 telem_image_scratch{};
 };
 
 ProcedureProfileRunner::ProcedureProfileRunner()
     : impl_(std::make_unique<Impl>())
 {
+    Robotics::register_builtin_robotics_drivers(HAL::HalDriverRegistry::instance());
 }
 
 ProcedureProfileRunner::ProcedureProfileRunner(std::shared_ptr<HAL::IFPGABus> fpga_bus)
     : impl_(std::make_unique<Impl>())
 {
+    Robotics::register_builtin_robotics_drivers(HAL::HalDriverRegistry::instance());
     set_fpga_bus(std::move(fpga_bus));
 }
 
 ProcedureProfileRunner::ProcedureProfileRunner(FpgaBackendPreference backend)
     : impl_(std::make_unique<Impl>())
 {
+    Robotics::register_builtin_robotics_drivers(HAL::HalDriverRegistry::instance());
     impl_->fpga_backend_pref = backend;
 }
 
@@ -833,6 +890,11 @@ bool ProcedureProfileRunner::load_profile_json(const std::string& json_str, std:
                 sc.voxel_um[i] = static_cast<float>(vox_node->arr_val[i].num_val);
             }
         }
+        if (const auto* cfg_obj = s.find("driver_config"); cfg_obj && cfg_obj->is_object()) {
+            sc.driver_config_json = serialize_json_node(*cfg_obj);
+        } else {
+            sc.driver_config_json = s.get_str("driver_config_json", "{}");
+        }
         cfg.sensor_slots.push_back(std::move(sc));
     }
 
@@ -864,6 +926,11 @@ bool ProcedureProfileRunner::load_profile_json(const std::string& json_str, std:
         pc.pacer_hz = static_cast<uint32_t>(p.get_num("pacer_hz", 20000.0));
         pc.max_ch_c_counts = static_cast<uint16_t>(
             std::clamp(p.get_num("max_ch_c_counts", 32000.0), 0.0, 65535.0));
+        if (const auto* cfg_obj = p.find("driver_config"); cfg_obj && cfg_obj->is_object()) {
+            pc.driver_config_json = serialize_json_node(*cfg_obj);
+        } else {
+            pc.driver_config_json = p.get_str("driver_config_json", "{}");
+        }
         cfg.actuator_phys.push_back(std::move(pc));
     }
 
@@ -1024,16 +1091,22 @@ bool ProcedureProfileRunner::configure_and_arm(std::string& out_error) {
     bool found_volumetric_pitch = false;
 
     for (const auto& slot : profile_.sensor_slots) {
-        auto twin = create_sensor_twin_for_slot(slot);
-        if (!twin) {
+        std::shared_ptr<HAL::ISensorDriver> drv = create_sensor_twin_for_slot(slot);
+        std::shared_ptr<HAL::IVirtualSensorTwin> twin =
+            std::dynamic_pointer_cast<HAL::IVirtualSensorTwin>(drv);
+        if (!drv) {
+            drv = HAL::HalDriverRegistry::instance().create_sensor_driver(
+                slot.driver_id, slot.driver_config_json);
+        }
+        if (!drv) {
             out_error = "Unsupported sensor driver_id: " + slot.driver_id;
             return false;
         }
-        if (!impl_->sensor_ring.register_sensor(slot.slot_id, twin)) {
+        if (!impl_->sensor_ring.register_sensor(slot.slot_id, drv)) {
             out_error = "Failed to register sensor slot " + std::to_string(slot.slot_id);
             return false;
         }
-        if (twin->is_volumetric() && !found_volumetric_pitch) {
+        if (drv->is_volumetric() && !found_volumetric_pitch) {
             primary_voxel_um = slot.voxel_um;
             found_volumetric_pitch = true;
         }
@@ -1041,20 +1114,32 @@ bool ProcedureProfileRunner::configure_and_arm(std::string& out_error) {
         if (slot.max_force_n > 0.0f) {
             impl_->max_allowed_force_n = slot.max_force_n;
         }
-        impl_->sensor_twins.push_back(std::move(twin));
+        if (twin) {
+            impl_->sensor_twins.push_back(std::move(twin));
+        }
     }
 
-    if (!impl_->sensor_ring.start_all()) {
-        out_error = "Failed to start multi-modal sensor slots";
-        return false;
-    }
-
-    // 3. Bind Active Multi-PHY Actuator Driver & Configure VirtualFPGABus BAR0
+    // 3. Bind Active Multi-PHY Actuator Driver & Optional 6/7-DoF Robot Arm Driver
     const auto& primary_phy = profile_.actuator_phys.front();
     impl_->actuator_driver = create_actuator_driver_for_phy(primary_phy);
+    const bool registry_has_arm =
+        HAL::HalDriverRegistry::instance().has_robot_arm_driver(primary_phy.driver_id);
+    if (!impl_->actuator_driver && registry_has_arm) {
+        impl_->actuator_driver = std::make_unique<HAL::RobotCanFdActuatorDriver>();
+    }
     if (!impl_->actuator_driver) {
         out_error = "Unsupported actuator driver_id: " + primary_phy.driver_id;
         return false;
+    }
+    if (!impl_->robot_arm_attached && registry_has_arm) {
+        auto arm_drv = HAL::HalDriverRegistry::instance().create_robot_arm_driver(
+            primary_phy.driver_id, primary_phy.driver_config_json);
+        if (!arm_drv || !arm_drv->connect()) {
+            out_error = "Failed to connect robot arm driver: " + primary_phy.driver_id;
+            return false;
+        }
+        (void)arm_drv->enable_servo();
+        impl_->robot_arm_driver = std::move(arm_drv);
     }
 
     // Bind the FPGA BAR0 backend: injected bus is reused; otherwise a fresh default backend per arm
@@ -1156,6 +1241,13 @@ bool ProcedureProfileRunner::configure_and_arm(std::string& out_error) {
     impl_->tumor_mesh.vertices.reserve(4096U);
     impl_->tumor_mesh.indices.reserve(12288U);
     impl_->clearance_calc = std::make_unique<AI::MarginClearanceCalculator>(ai_cfg);
+
+    // Start multi-modal sensors right before BAR0 arming so ONNX compilation time does not
+    // consume the 50 ms SensorMultiplexerRing initial staleness window.
+    if (!impl_->sensor_ring.start_all()) {
+        out_error = "Failed to start multi-modal sensor slots";
+        return false;
+    }
 
     if (!rearm_bar0_nominal()) {
         out_error = std::string("Failed to arm ") + impl_->fpga_bus->backend_name() + " BAR0 safety registers";
@@ -1282,11 +1374,42 @@ bool ProcedureProfileRunner::execute_single_closed_loop_tick(
     const uint32_t ingested = impl_->sensor_ring.poll_and_fuse_tick();
     const auto snap = impl_->sensor_ring.get_fused_snapshot();
     if (ingested == 0U || !snap.has_volumetric_frame || snap.primary_volume.zero_copy_data_ptr == nullptr) {
+        if (snap.has_stale_critical_sensor) {
+            if (fpga.get_interlock_status().is_cleared) {
+                fpga.trip_interlock(HAL::InterlockCause::OPTICAL_FIBER_BREAK);
+            }
+            const auto ilock = fpga.get_interlock_status();
+            const uint64_t now_ns = monotonic_now_ns();
+            if (impl_->robot_arm_driver && impl_->robot_arm_driver->is_connected()) {
+                impl_->arm_cmd_scratch.command_timestamp_ns = now_ns;
+                impl_->arm_cmd_scratch.seq_id = static_cast<uint64_t>(impl_->loop_seq + 1U);
+                impl_->arm_cmd_scratch.dof = impl_->robot_arm_driver->dof();
+                impl_->arm_cmd_scratch.mode = Robotics::RobotControlMode::HoldPosition;
+                impl_->arm_cmd_scratch.safety_gate = false;
+                (void)impl_->robot_arm_driver->send_command(impl_->arm_cmd_scratch);
+            }
+            if (!impl_->telemetry_sinks.empty()) {
+                auto& st = impl_->telem_status_scratch;
+                st.timestamp_ns = now_ns;
+                st.frame_seq = static_cast<uint64_t>(impl_->loop_seq);
+                st.interlock_cause = ilock.active_fault;
+                st.interlock_cleared = ilock.is_cleared;
+                st.has_stale_sensor = true;
+                st.stale_slot_mask = snap.stale_slot_mask;
+                st.min_tracking_confidence = snap.min_tracking_confidence;
+                std::snprintf(st.status_message.data(), st.status_message.size(), "STALE_SENSOR_VETO");
+                for (auto& sink : impl_->telemetry_sinks) {
+                    if (sink && sink->is_running()) {
+                        (void)sink->publish_status(st);
+                    }
+                }
+            }
+        }
         return false;
     }
 
-    // Check tracking confidence gate
-    if (snap.min_tracking_confidence < impl_->required_min_confidence) {
+    // Check tracking confidence gate & sensor staleness watchdog
+    if (snap.has_stale_critical_sensor || snap.min_tracking_confidence < impl_->required_min_confidence) {
         fpga.trip_interlock(HAL::InterlockCause::OPTICAL_FIBER_BREAK);
     }
 
@@ -1532,10 +1655,11 @@ bool ProcedureProfileRunner::execute_single_closed_loop_tick(
     const uint32_t loop_us = static_cast<uint32_t>(out_loop_ms * 1000.0);
 
     // 5. Zero-PHI 64-Byte Hardware Flight Recorder Sample
+    const uint64_t now_ns = monotonic_now_ns();
     impl_->rtl_clk_tick += impl_->pacer_cycles;
     impl_->blackbox.record_from_fpga(
         fpga,
-        monotonic_now_ns(),
+        now_ns,
         impl_->rtl_clk_tick,
         sp.ch_a,
         sp.ch_b,
@@ -1544,7 +1668,81 @@ bool ProcedureProfileRunner::execute_single_closed_loop_tick(
         pushed ? static_cast<uint8_t>(1U) : static_cast<uint8_t>(0U),
         loop_us);
 
-    return pushed && fpga.get_interlock_status().is_cleared;
+    // 6. Drive Attached 6/7-DoF Robot Arm & Publish Non-Blocking Telemetry Out
+    const auto ilock = fpga.get_interlock_status();
+    const bool arm_safety_gate =
+        !reg_veto && ilock.is_cleared && !snap.has_stale_critical_sensor;
+
+    if (impl_->robot_arm_driver && impl_->robot_arm_driver->is_connected()) {
+        (void)impl_->robot_arm_driver->poll_state(impl_->arm_state_scratch);
+        auto& cmd = impl_->arm_cmd_scratch;
+        cmd.command_timestamp_ns = now_ns;
+        cmd.seq_id = static_cast<uint64_t>(impl_->loop_seq);
+        cmd.dof = impl_->robot_arm_driver->dof();
+        cmd.mode = arm_safety_gate
+            ? Robotics::RobotControlMode::CartesianPose
+            : Robotics::RobotControlMode::HoldPosition;
+        cmd.safety_gate = arm_safety_gate;
+        cmd.T_target_base_ee = {
+            1.0f, 0.0f, 0.0f, clamped_act_arr[0],
+            0.0f, 1.0f, 0.0f, clamped_act_arr[1],
+            0.0f, 0.0f, 1.0f, clamped_act_arr[2],
+            0.0f, 0.0f, 0.0f, 1.0f
+        };
+        (void)impl_->robot_arm_driver->send_command(cmd);
+    }
+
+    if (!impl_->telemetry_sinks.empty()) {
+        auto& tr = impl_->telem_transform_scratch;
+        tr.timestamp_ns = now_ns;
+        tr.frame_seq = static_cast<uint64_t>(impl_->loop_seq);
+        tr.T_matrix = {
+            1.0f, 0.0f, 0.0f, clamped_act_arr[0],
+            0.0f, 1.0f, 0.0f, clamped_act_arr[1],
+            0.0f, 0.0f, 1.0f, clamped_act_arr[2],
+            0.0f, 0.0f, 0.0f, 1.0f
+        };
+        tr.target_world_mm = {p_world_mm.x, p_world_mm.y, p_world_mm.z};
+        tr.clamped_actuator_mm = clamped_act_arr;
+        if (impl_->robot_arm_driver && impl_->robot_arm_driver->is_connected()) {
+            tr.wrench_6d = impl_->arm_state_scratch.external_wrench_6d;
+        }
+        tr.registration_residual_um = live_reg_residual_um;
+        tr.min_sdf_um = out_min_sdf_um;
+        tr.actuation_gate = arm_safety_gate;
+        tr.workspace_clamped = was_clamped;
+
+        auto& st = impl_->telem_status_scratch;
+        st.timestamp_ns = now_ns;
+        st.frame_seq = static_cast<uint64_t>(impl_->loop_seq);
+        st.interlock_cause = ilock.active_fault;
+        st.interlock_cleared = ilock.is_cleared;
+        st.has_stale_sensor = snap.has_stale_critical_sensor;
+        st.stale_slot_mask = snap.stale_slot_mask;
+        st.min_tracking_confidence = snap.min_tracking_confidence;
+        if (ilock.is_cleared && !snap.has_stale_critical_sensor) {
+            std::snprintf(st.status_message.data(), st.status_message.size(), "NOMINAL");
+        } else {
+            std::snprintf(st.status_message.data(), st.status_message.size(),
+                          "%s", interlock_cause_label(ilock.active_fault));
+        }
+
+        const bool has_slice = HAL::ITelemetrySink::extract_central_slice_from_snapshot(
+            snap, impl_->telem_image_scratch);
+
+        for (auto& sink : impl_->telemetry_sinks) {
+            if (!sink || !sink->is_running()) {
+                continue;
+            }
+            (void)sink->publish_transform(tr);
+            (void)sink->publish_status(st);
+            if (has_slice) {
+                (void)sink->publish_image_slice(impl_->telem_image_scratch);
+            }
+        }
+    }
+
+    return pushed && ilock.is_cleared;
 }
 
 SteadyStateBenchmarkMetrics ProcedureProfileRunner::run_steady_state_benchmark(uint32_t frame_count) {
@@ -1869,6 +2067,49 @@ bool ProcedureProfileRunner::replace_sensor_slot_driver(
         return driver->start();
     }
     return true;
+}
+
+bool ProcedureProfileRunner::attach_robot_arm_driver(
+    std::shared_ptr<Robotics::IRobotArmDriver> arm_driver)
+{
+    if (!arm_driver) {
+        return false;
+    }
+    if (!arm_driver->is_connected() && !arm_driver->connect()) {
+        return false;
+    }
+    (void)arm_driver->enable_servo();
+    impl_->robot_arm_driver = std::move(arm_driver);
+    impl_->robot_arm_attached = true;
+    return true;
+}
+
+std::shared_ptr<Robotics::IRobotArmDriver> ProcedureProfileRunner::robot_arm_driver() const noexcept {
+    return impl_->robot_arm_driver;
+}
+
+bool ProcedureProfileRunner::add_telemetry_sink(std::shared_ptr<HAL::ITelemetrySink> sink) {
+    if (!sink) {
+        return false;
+    }
+    if (!sink->is_running() && !sink->start()) {
+        return false;
+    }
+    impl_->telemetry_sinks.push_back(std::move(sink));
+    return true;
+}
+
+void ProcedureProfileRunner::clear_telemetry_sinks() {
+    impl_->telemetry_sinks.clear();
+}
+
+void ProcedureProfileRunner::set_safety_floor_um(uint32_t safety_floor_um) noexcept {
+    if (safety_floor_um > 0U) {
+        profile_.fpga_bar0_safety.min_sdf_floor_um = safety_floor_um;
+        if (is_armed_ && impl_->fpga_bus) {
+            impl_->fpga_bus->write_reg32(HAL::FPGARegisters::REG_SAFETY_FLOOR_UM, safety_floor_um);
+        }
+    }
 }
 
 void ProcedureProfileRunner::set_world_to_actuator_transform(

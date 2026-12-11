@@ -1306,6 +1306,8 @@ bool DvrkCrtkArmDriver::send_state_command(CrtkStateCommand cmd) noexcept {
     }
     if (cmd == CrtkStateCommand::ClearFault) {
         faulted_ = false;
+        clear_fault_pending_ = true;
+        clear_fault_grace_until_ns_ = monotonic_steady_ns() + 50'000'000ULL;
         state_.is_faulted = false;
         state_.reflex_or_estop_active = false;
     }
@@ -1407,7 +1409,13 @@ void DvrkCrtkArmDriver::apply_packet(const CrtkPacket& pkt) noexcept {
             crtk_state_.timestamp_ns = ts;
 
             if (pkt.operating_state == CrtkOperatingState::FAULT) {
+                if (clear_fault_pending_ && monotonic_steady_ns() < clear_fault_grace_until_ns_) {
+                    return;
+                }
+                clear_fault_pending_ = false;
                 faulted_ = true;
+            } else {
+                clear_fault_pending_ = false;
             }
 
             if (faulted_) {

@@ -3,11 +3,14 @@
 #include "actuator_driver_interface.hpp"
 #include "blackbox_524b_recorder.hpp"
 #include "fpga_bus_interface.hpp"
+#include "hal_driver_registry.hpp"
 #include "multimodal_actuator_drivers.hpp"
 #include "multimodal_sensor_twins.hpp"
 #include "onnx_container_guard.hpp"
 #include "sensor_driver_interface.hpp"
 #include "sensor_multiplexer_ring.hpp"
+#include "surgical_core/robotics/robot_arm_driver_interface.hpp"
+#include "telemetry_sink_interface.hpp"
 #include "virtual_fpga_bus.hpp"
 
 #include <array>
@@ -26,6 +29,7 @@ struct ProfileSensorSlotConfig {
     std::array<float, 3> voxel_um{39.0f, 39.0f, 15.0f};
     float                min_confidence{0.80f};
     float                max_force_n{0.0f};
+    std::string          driver_config_json{"{}"};
 };
 
 struct ProfileAiContainerConfig {
@@ -40,6 +44,7 @@ struct ProfileActuatorPhyConfig {
     std::string driver_id;
     uint32_t    pacer_hz{20000};
     uint16_t    max_ch_c_counts{32000};
+    std::string driver_config_json{"{}"};
 };
 
 struct ProfileFpgaSafetyConfig {
@@ -204,6 +209,14 @@ public:
     /// Replaces a registered sensor slot driver (e.g., to drive live SE(3) T_sensor_to_world[16] frames).
     bool replace_sensor_slot_driver(uint8_t slot_id, std::shared_ptr<HAL::ISensorDriver> driver);
 
+    /// Attaches a 6/7-DoF robotic arm driver (e.g., KUKA FRI, Franka FCI, dVRK CRTK).
+    bool attach_robot_arm_driver(std::shared_ptr<Robotics::IRobotArmDriver> arm_driver);
+    [[nodiscard]] std::shared_ptr<Robotics::IRobotArmDriver> robot_arm_driver() const noexcept;
+
+    /// Attaches a non-blocking telemetry sink (e.g., OpenIGTLinkServerSink, Ros2CrtkTelemetrySink).
+    bool add_telemetry_sink(std::shared_ptr<HAL::ITelemetrySink> sink);
+    void clear_telemetry_sinks();
+
     /// Configures calibrated SE(3) T_world_to_actuator (row-major 4x4, translation in mm at [3],[7],[11]).
     void set_world_to_actuator_transform(const std::array<float, 16>& T_world_to_actuator_row_major) noexcept;
     [[nodiscard]] std::array<float, 16> get_world_to_actuator_transform() const noexcept;
@@ -213,11 +226,7 @@ public:
     void inject_registration_residual_um(float residual_um) noexcept;
 
     /// Overrides the active profile's SAF-01 d_SDF safety floor threshold in micrometers.
-    void set_safety_floor_um(uint32_t safety_floor_um) noexcept {
-        if (safety_floor_um > 0U) {
-            profile_.fpga_bar0_safety.min_sdf_floor_um = safety_floor_um;
-        }
-    }
+    void set_safety_floor_um(uint32_t safety_floor_um) noexcept;
 
     /// Supplies Root-CA-certified technician manifest credentials verified by ApplianceMtlsDaemon.
     void set_verified_signer_credentials(

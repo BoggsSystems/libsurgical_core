@@ -351,3 +351,20 @@ target_link_libraries(test_lab_udp_robot_arms PRIVATE
     surgical_registration
 )
 add_test(NAME LabUdpRobotArmsTestSuite COMMAND test_lab_udp_robot_arms)
+
+add_executable(test_lab_adapters_e2e_closed_loop test_lab_adapters_e2e_closed_loop.cpp)
+target_link_libraries(test_lab_adapters_e2e_closed_loop PRIVATE
+    surgical_benchmark
+    surgical_robotics
+    surgical_hal
+    surgical_safety
+    surgical_registration
+    surgical_ai
+    surgical_reconstruction
+)
+add_dependencies(test_lab_adapters_e2e_closed_loop mock_spectralradar_sdk mock_verasonics_sdk)
+target_compile_definitions(test_lab_adapters_e2e_closed_loop PRIVATE
+    MOCK_SPECTRALRADAR_PATH="$<TARGET_FILE:mock_spectralradar_sdk>"
+    MOCK_VERASONICS_PATH="$<TARGET_FILE:mock_verasonics_sdk>"
+)
+add_test(NAME LabAdaptersE2EClosedLoopTestSuite COMMAND test_lab_adapters_e2e_closed_loop)

@@ -343,3 +343,11 @@ add_test(NAME LabDvrkCrtkAdapterTestSuite COMMAND test_lab_dvrk_crtk_adapter)
 add_executable(test_lab_openigtlink_adapter test_lab_openigtlink_adapter.cpp)
 target_link_libraries(test_lab_openigtlink_adapter PRIVATE surgical_hal)
 add_test(NAME LabOpenIgtLinkAdapterTestSuite COMMAND test_lab_openigtlink_adapter)
+
+add_executable(test_lab_udp_robot_arms test_lab_udp_robot_arms.cpp)
+target_link_libraries(test_lab_udp_robot_arms PRIVATE
+    surgical_robotics
+    surgical_hal
+    surgical_registration
+)
+add_test(NAME LabUdpRobotArmsTestSuite COMMAND test_lab_udp_robot_arms)

@@ -310,3 +310,24 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests_cockpit_gpu.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests_clinical_io.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests_rtl_verilator.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests_appliance_os.cmake)
+
+add_library(mock_spectralradar_sdk SHARED mock_spectralradar_sdk.cpp)
+target_include_directories(mock_spectralradar_sdk PRIVATE
+    ${SURGICAL_CORE_ROOT_DIR}/src/hal/include
+    ${SURGICAL_CORE_ROOT_DIR}/src/hal/virtual
+)
+
+add_library(mock_verasonics_sdk SHARED mock_verasonics_sdk.cpp)
+target_include_directories(mock_verasonics_sdk PRIVATE
+    ${SURGICAL_CORE_ROOT_DIR}/src/hal/include
+    ${SURGICAL_CORE_ROOT_DIR}/src/hal/virtual
+)
+
+add_executable(test_lab_imaging_sdk_adapters test_lab_imaging_sdk_adapters.cpp)
+target_link_libraries(test_lab_imaging_sdk_adapters PRIVATE surgical_hal)
+add_dependencies(test_lab_imaging_sdk_adapters mock_spectralradar_sdk mock_verasonics_sdk)
+target_compile_definitions(test_lab_imaging_sdk_adapters PRIVATE
+    MOCK_SPECTRALRADAR_PATH="$<TARGET_FILE:mock_spectralradar_sdk>"
+    MOCK_VERASONICS_PATH="$<TARGET_FILE:mock_verasonics_sdk>"
+)
+add_test(NAME LabImagingSdkAdaptersTestSuite COMMAND test_lab_imaging_sdk_adapters)

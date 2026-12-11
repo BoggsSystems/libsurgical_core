@@ -120,3 +120,8 @@ if(verilator_FOUND)
         SURGICAL_CORE_HAS_VERILATOR=1
         SC200_VERILATOR_PCIE_LINK_WIDTH=${SC200_PCIE_LINK_WIDTH})
 endif()
+
+target_sources(surgical_hal PRIVATE
+    ${HAL_DRIVERS_DIR}/lab_adapters/thorlabs_oct_driver.cpp
+    ${HAL_DRIVERS_DIR}/lab_adapters/verasonics_us_driver.cpp
+)

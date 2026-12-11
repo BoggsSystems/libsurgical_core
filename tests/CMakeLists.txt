@@ -310,3 +310,10 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests_cockpit_gpu.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests_clinical_io.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests_rtl_verilator.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests_appliance_os.cmake)
+
+add_executable(test_lab_dvrk_crtk_adapter test_lab_dvrk_crtk_adapter.cpp)
+target_link_libraries(test_lab_dvrk_crtk_adapter PRIVATE
+    surgical_robotics
+    surgical_hal
+)
+add_test(NAME LabDvrkCrtkAdapterTestSuite COMMAND test_lab_dvrk_crtk_adapter)

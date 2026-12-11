@@ -310,3 +310,8 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests_cockpit_gpu.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests_clinical_io.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests_rtl_verilator.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/tests_appliance_os.cmake)
+
+# Lab Adapter: Pure C++23 OpenIGTLink v2/v3 TCP Adapter Suite
+add_executable(test_lab_openigtlink_adapter test_lab_openigtlink_adapter.cpp)
+target_link_libraries(test_lab_openigtlink_adapter PRIVATE surgical_hal)
+add_test(NAME LabOpenIgtLinkAdapterTestSuite COMMAND test_lab_openigtlink_adapter)

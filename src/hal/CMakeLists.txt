@@ -120,3 +120,10 @@ if(verilator_FOUND)
         SURGICAL_CORE_HAS_VERILATOR=1
         SC200_VERILATOR_PCIE_LINK_WIDTH=${SC200_PCIE_LINK_WIDTH})
 endif()
+
+# Lab Adapters: Pure C++23 OpenIGTLink v2/v3 TCP Client, Server Sink & Peer Simulator
+target_sources(surgical_hal PRIVATE
+    ${HAL_DRIVERS_DIR}/lab_adapters/openigtlink_driver.cpp
+    ${HAL_INCLUDE_DIR}/lab_adapters/openigtlink_driver.hpp
+    ${HAL_INCLUDE_DIR}/lab_adapters/openigtlink_simulator.hpp
+)

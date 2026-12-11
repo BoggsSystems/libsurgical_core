@@ -124,4 +124,7 @@ endif()
 target_sources(surgical_hal PRIVATE
     ${HAL_DRIVERS_DIR}/lab_adapters/thorlabs_oct_driver.cpp
     ${HAL_DRIVERS_DIR}/lab_adapters/verasonics_us_driver.cpp
+    ${HAL_DRIVERS_DIR}/lab_adapters/openigtlink_driver.cpp
+    ${HAL_INCLUDE_DIR}/lab_adapters/openigtlink_driver.hpp
+    ${HAL_INCLUDE_DIR}/lab_adapters/openigtlink_simulator.hpp
 )

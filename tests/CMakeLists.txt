@@ -338,3 +338,8 @@ target_link_libraries(test_lab_dvrk_crtk_adapter PRIVATE
     surgical_hal
 )
 add_test(NAME LabDvrkCrtkAdapterTestSuite COMMAND test_lab_dvrk_crtk_adapter)
+
+# Lab Adapter: Pure C++23 OpenIGTLink v2/v3 TCP Adapter Suite
+add_executable(test_lab_openigtlink_adapter test_lab_openigtlink_adapter.cpp)
+target_link_libraries(test_lab_openigtlink_adapter PRIVATE surgical_hal)
+add_test(NAME LabOpenIgtLinkAdapterTestSuite COMMAND test_lab_openigtlink_adapter)

@@ -17,3 +17,8 @@ target_link_libraries(surgical_robotics PUBLIC
     surgical_hal
     surgical_registration
 )
+
+target_sources(surgical_robotics PRIVATE
+    adapters/kuka_fri_udp_driver.cpp
+    adapters/franka_fci_udp_driver.cpp
+)

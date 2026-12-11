@@ -16,6 +16,7 @@ set(HAL_SOURCES
     ${HAL_VIRTUAL_DIR}/multimodal_sensor_twins.cpp
     ${HAL_VIRTUAL_DIR}/multimodal_actuator_drivers.cpp
     ${HAL_DRIVERS_DIR}/physical_sensor_drivers.cpp
+    ${HAL_DRIVERS_DIR}/hal_driver_registry.cpp
     ${HAL_LINUX_DIR}/linux_fpga_bus.cpp
 )
 
@@ -27,6 +28,8 @@ set(HAL_HEADERS
     ${HAL_INCLUDE_DIR}/sensor_driver_interface.hpp
     ${HAL_INCLUDE_DIR}/actuator_driver_interface.hpp
     ${HAL_INCLUDE_DIR}/physical_sensor_drivers.hpp
+    ${HAL_INCLUDE_DIR}/telemetry_sink_interface.hpp
+    ${HAL_INCLUDE_DIR}/hal_driver_registry.hpp
     ${HAL_VIRTUAL_DIR}/lockfree_ring_buffer.hpp
     ${HAL_VIRTUAL_DIR}/virtual_framegrabber.hpp
     ${HAL_VIRTUAL_DIR}/virtual_fpga_bus.hpp
@@ -49,12 +52,14 @@ endif()
 
 add_library(surgical_hal STATIC ${HAL_SOURCES} ${HAL_HEADERS})
 target_include_directories(surgical_hal PUBLIC 
+    ${SURGICAL_CORE_ROOT_DIR}/include
     ${HAL_INCLUDE_DIR} 
     ${HAL_VIRTUAL_DIR}
     ${HAL_LINUX_DIR}
     ${HAL_DRIVER_DIR}
     $<$<BOOL:${verilator_FOUND}>:${CMAKE_CURRENT_SOURCE_DIR}/verilator>
 )
+target_link_libraries(surgical_hal PUBLIC ${CMAKE_DL_LIBS})
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(surgical_hal PUBLIC rt)
 endif()

@@ -130,8 +130,12 @@ struct TensorRTInferenceEngine::CudaImpl {
         if (buffer.empty() && !config.model_file_path.empty()) {
             std::unique_ptr<nvinfer1::IBuilder> builder(nvinfer1::createInferBuilder(g_trt_logger));
             if (builder) {
+#if defined(NV_TENSORRT_MAJOR) && NV_TENSORRT_MAJOR >= 10
+                const uint32_t explicit_batch = 0U;
+#else
                 const uint32_t explicit_batch =
                     1U << static_cast<uint32_t>(nvinfer1::NetworkDefinitionCreationFlag::kEXPLICIT_BATCH);
+#endif
                 std::unique_ptr<nvinfer1::INetworkDefinition> network(builder->createNetworkV2(explicit_batch));
                 std::unique_ptr<nvonnxparser::IParser> parser(
                     network ? nvonnxparser::createParser(*network, g_trt_logger) : nullptr);
@@ -141,11 +145,13 @@ struct TensorRTInferenceEngine::CudaImpl {
                         static_cast<int>(nvinfer1::ILogger::Severity::kWARNING))) {
                     std::unique_ptr<nvinfer1::IBuilderConfig> bcfg(builder->createBuilderConfig());
                     if (bcfg) {
+#if !defined(NV_TENSORRT_MAJOR) || NV_TENSORRT_MAJOR < 11
                         if (config.precision == Precision::FP16 && builder->platformHasFastFp16()) {
                             bcfg->setFlag(nvinfer1::BuilderFlag::kFP16);
                         } else if (config.precision == Precision::INT8 && builder->platformHasFastInt8()) {
                             bcfg->setFlag(nvinfer1::BuilderFlag::kINT8);
                         }
+#endif
                         std::unique_ptr<nvinfer1::IHostMemory> plan(
                             builder->buildSerializedNetwork(*network, *bcfg));
                         if (plan && plan->size() > 0) {

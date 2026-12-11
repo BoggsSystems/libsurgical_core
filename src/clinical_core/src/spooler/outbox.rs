@@ -4,10 +4,58 @@ use crate::fhir::FhirDispatcher;
 use crate::tls13::TlsConfig;
 use std::collections::VecDeque;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
+
+extern "C" {
+    fn sc_crypto_random_bytes(out: *mut u8, len: usize) -> std::os::raw::c_int;
+    fn sc_crypto_sha256(data: *const u8, len: usize, out32: *mut u8) -> std::os::raw::c_int;
+    fn sc_aes256_gcm_seal(
+        key: *const u8,
+        iv: *const u8,
+        aad: *const u8,
+        aad_len: usize,
+        pt: *const u8,
+        pt_len: usize,
+        ct_out: *mut u8,
+        tag_out: *mut u8,
+    ) -> std::os::raw::c_int;
+    fn sc_aes256_gcm_open(
+        key: *const u8,
+        iv: *const u8,
+        aad: *const u8,
+        aad_len: usize,
+        ct: *const u8,
+        ct_len: usize,
+        tag: *const u8,
+        pt_out: *mut u8,
+    ) -> std::os::raw::c_int;
+}
+
+fn derive_wal_key(storage_path: &str) -> [u8; 32] {
+    if let Ok(hex) = std::env::var("SURGICAL_OUTBOX_WAL_KEY_HEX") {
+        let h = hex.trim();
+        if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let mut key = [0u8; 32];
+            for (i, chunk) in h.as_bytes().chunks_exact(2).enumerate() {
+                if let Ok(s) = std::str::from_utf8(chunk) {
+                    if let Ok(v) = u8::from_str_radix(s, 16) {
+                        key[i] = v;
+                    }
+                }
+            }
+            return key;
+        }
+    }
+    let material = format!("SurgicalCore-Outbox-AES256GCM-v1:{}", storage_path);
+    let mut key = [0u8; 32];
+    unsafe {
+        let _ = sc_crypto_sha256(material.as_ptr(), material.len(), key.as_mut_ptr());
+    }
+    key
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobState {
@@ -51,6 +99,15 @@ pub struct TransactionalOutbox {
 
 impl TransactionalOutbox {
     pub fn new(storage_path: &str, pacs_url: &str, fhir_url: &str) -> Self {
+        Self::new_with_wal_key(storage_path, pacs_url, fhir_url, derive_wal_key(storage_path))
+    }
+
+    pub fn new_with_wal_key(
+        storage_path: &str,
+        pacs_url: &str,
+        fhir_url: &str,
+        wal_key: [u8; 32],
+    ) -> Self {
         let spool_dir = PathBuf::from(format!("{}_spool", storage_path));
         fs::create_dir_all(&spool_dir).ok();
 
@@ -61,7 +118,7 @@ impl TransactionalOutbox {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().and_then(|e| e.to_str()) == Some("job") {
-                    if let Ok(job) = Self::read_job_from_disk(&path) {
+                    if let Ok(job) = Self::read_job_from_disk(&path, &wal_key) {
                         if job.state != JobState::Completed {
                             initial_jobs.push_back(job);
                         }
@@ -75,7 +132,7 @@ impl TransactionalOutbox {
             while let Ok(cmd) = rx.recv() {
                 match cmd {
                     PersistCmd::Write(path, job) => {
-                        let _ = Self::write_job_to_disk(&path, &job);
+                        let _ = Self::write_job_to_disk(&path, &job, &wal_key);
                     }
                     PersistCmd::Remove(path) => {
                         let _ = fs::remove_file(&path);
@@ -277,19 +334,19 @@ impl TransactionalOutbox {
 
     fn fallback_procedure_json(job: &OutboxJob) -> String {
         format!(
-            "{{\n  \"resourceType\": \"Procedure\",\n  \"id\": \"ablation-procedure-{}\",\n  \"status\": \"completed\",\n  \"subject\": {{ \"reference\": \"Patient/{}\" }}\n}}",
+            "{{\n  \"resourceType\": \"Procedure\",\n  \"id\": \"ablation-procedure-{}\",\n  \"status\": \"completed\",\n  \"subject\": {{ \"identifier\": {{ \"system\": \"urn:surgicalcore:mrn\", \"value\": \"{}\" }} }}\n}}",
             job.stage_index, job.patient_id
         )
     }
 
-    // Binary On-Disk Serialization Format (Crash Recovery)
-    // 'SCO2': [4B Magic][1B State][4B Retry][4B Stage][4B PidLen][Pid][4B FhirLen][Fhir][4B ProcLen][Proc][4B DicomLen][Dicom]
-    // Also supports reading legacy 'SCOB' files without ProcLen/Proc.
-    fn write_job_to_disk(path: &Path, job: &OutboxJob) -> std::io::Result<()> {
+    // Encrypted On-Disk Serialization Format (Crash Recovery):
+    // 'SCOE': [4B Magic][12B GCM Nonce][16B GCM Tag][AES-256-GCM Ciphertext of 'SCO2' frame]
+    // Plaintext 'SCO2': [4B Magic][1B State][4B Retry][4B Stage][4B PidLen][Pid][4B FhirLen][Fhir][4B ProcLen][Proc][4B DicomLen][Dicom]
+    fn write_job_to_disk(path: &Path, job: &OutboxJob, wal_key: &[u8; 32]) -> std::io::Result<()> {
         let pid_bytes = job.patient_id.as_bytes();
         let fhir_bytes = job.fhir_payload.as_bytes();
         let proc_bytes = job.fhir_procedure_payload.as_bytes();
-        let header_len = 4
+        let pt_len = 4
             + 1
             + 4
             + 4
@@ -299,45 +356,119 @@ impl TransactionalOutbox {
             + fhir_bytes.len()
             + 4
             + proc_bytes.len()
-            + 4;
+            + 4
+            + job.dicom_payload.len();
 
-        let mut header = Vec::with_capacity(header_len);
-        header.extend_from_slice(b"SCO2");
-        header.push(job.state as u8);
-        header.extend_from_slice(&job.retry_count.to_le_bytes());
-        header.extend_from_slice(&job.stage_index.to_le_bytes());
-        header.extend_from_slice(&(pid_bytes.len() as u32).to_le_bytes());
-        header.extend_from_slice(pid_bytes);
-        header.extend_from_slice(&(fhir_bytes.len() as u32).to_le_bytes());
-        header.extend_from_slice(fhir_bytes);
-        header.extend_from_slice(&(proc_bytes.len() as u32).to_le_bytes());
-        header.extend_from_slice(proc_bytes);
-        header.extend_from_slice(&(job.dicom_payload.len() as u32).to_le_bytes());
+        let mut pt = Vec::with_capacity(pt_len);
+        pt.extend_from_slice(b"SCO2");
+        pt.push(job.state as u8);
+        pt.extend_from_slice(&job.retry_count.to_le_bytes());
+        pt.extend_from_slice(&job.stage_index.to_le_bytes());
+        pt.extend_from_slice(&(pid_bytes.len() as u32).to_le_bytes());
+        pt.extend_from_slice(pid_bytes);
+        pt.extend_from_slice(&(fhir_bytes.len() as u32).to_le_bytes());
+        pt.extend_from_slice(fhir_bytes);
+        pt.extend_from_slice(&(proc_bytes.len() as u32).to_le_bytes());
+        pt.extend_from_slice(proc_bytes);
+        pt.extend_from_slice(&(job.dicom_payload.len() as u32).to_le_bytes());
+        pt.extend_from_slice(&job.dicom_payload);
 
-        let mut f = File::create(path)?;
-        let slices = [
-            std::io::IoSlice::new(&header),
-            std::io::IoSlice::new(&job.dicom_payload),
-        ];
-        let total_expected = header.len() + job.dicom_payload.len();
-        let written = f.write_vectored(&slices)?;
-        if written < total_expected {
-            if written < header.len() {
-                f.write_all(&header[written..])?;
-                f.write_all(&job.dicom_payload)?;
-            } else {
-                let dicom_offset = written - header.len();
-                f.write_all(&job.dicom_payload[dicom_offset..])?;
-            }
+        let mut iv = [0u8; 12];
+        let mut tag = [0u8; 16];
+        let mut ct = vec![0u8; pt.len()];
+        let aad = job.job_id.as_bytes();
+        let ok = unsafe {
+            sc_crypto_random_bytes(iv.as_mut_ptr(), iv.len()) == 1
+                && sc_aes256_gcm_seal(
+                    wal_key.as_ptr(),
+                    iv.as_ptr(),
+                    aad.as_ptr(),
+                    aad.len(),
+                    pt.as_ptr(),
+                    pt.len(),
+                    ct.as_mut_ptr(),
+                    tag.as_mut_ptr(),
+                ) == 1
+        };
+        if !ok {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "AES-256-GCM outbox encryption failed",
+            ));
         }
+
+        let tmp_path = path.with_extension("job.tmp");
+        {
+            let mut f = File::create(&tmp_path)?;
+            f.write_all(b"SCOE")?;
+            f.write_all(&iv)?;
+            f.write_all(&tag)?;
+            f.write_all(&ct)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp_path, path)?;
         Ok(())
     }
 
-    fn read_job_from_disk(path: &Path) -> std::io::Result<OutboxJob> {
-        let mut f = File::open(path)?;
-        let mut magic = [0u8; 4];
-        f.read_exact(&mut magic)?;
-        let has_proc = match &magic {
+    fn read_job_from_disk(path: &Path, wal_key: &[u8; 32]) -> std::io::Result<OutboxJob> {
+        let raw = fs::read(path)?;
+        if raw.len() < 4 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Truncated outbox job file",
+            ));
+        }
+
+        let job_id = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("UNKNOWN")
+            .to_string();
+
+        let pt_owned: Vec<u8>;
+        let buf: &[u8] = if &raw[..4] == b"SCOE" {
+            if raw.len() < 36 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Truncated SCOE header",
+                ));
+            }
+            let iv = &raw[4..16];
+            let tag = &raw[16..32];
+            let ct = &raw[32..];
+            let mut pt = vec![0u8; ct.len()];
+            let aad = job_id.as_bytes();
+            let ok = unsafe {
+                sc_aes256_gcm_open(
+                    wal_key.as_ptr(),
+                    iv.as_ptr(),
+                    aad.as_ptr(),
+                    aad.len(),
+                    ct.as_ptr(),
+                    ct.len(),
+                    tag.as_ptr(),
+                    pt.as_mut_ptr(),
+                ) == 1
+            };
+            if !ok {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "SCOE AES-256-GCM authentication failed",
+                ));
+            }
+            pt_owned = pt;
+            &pt_owned
+        } else {
+            &raw
+        };
+
+        if buf.len() < 25 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Truncated inner outbox frame",
+            ));
+        }
+        let has_proc = match &buf[..4] {
             b"SCO2" => true,
             b"SCOB" => false,
             _ => {
@@ -348,54 +479,50 @@ impl TransactionalOutbox {
             }
         };
 
-        let mut state_byte = [0u8; 1];
-        f.read_exact(&mut state_byte)?;
-        let state = match state_byte[0] {
+        let state = match buf[4] {
             1 => JobState::InFlight,
             2 => JobState::Completed,
             3 => JobState::FailedRetrying,
             _ => JobState::Pending,
         };
+        let mut cursor = 5usize;
+        let read_u32 = |c: &mut usize| -> std::io::Result<u32> {
+            if *c + 4 > buf.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Unexpected EOF reading u32",
+                ));
+            }
+            let v = u32::from_le_bytes([buf[*c], buf[*c + 1], buf[*c + 2], buf[*c + 3]]);
+            *c += 4;
+            Ok(v)
+        };
+        let read_slice = |c: &mut usize, len: usize| -> std::io::Result<&[u8]> {
+            if *c + len > buf.len() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Unexpected EOF reading slice",
+                ));
+            }
+            let s = &buf[*c..*c + len];
+            *c += len;
+            Ok(s)
+        };
 
-        let mut u32_buf = [0u8; 4];
-        f.read_exact(&mut u32_buf)?;
-        let retry_count = u32::from_le_bytes(u32_buf);
-
-        f.read_exact(&mut u32_buf)?;
-        let stage_index = u32::from_le_bytes(u32_buf);
-
-        f.read_exact(&mut u32_buf)?;
-        let pid_len = u32::from_le_bytes(u32_buf) as usize;
-        let mut pid_bytes = vec![0u8; pid_len];
-        f.read_exact(&mut pid_bytes)?;
-        let patient_id = String::from_utf8_lossy(&pid_bytes).to_string();
-
-        f.read_exact(&mut u32_buf)?;
-        let fhir_len = u32::from_le_bytes(u32_buf) as usize;
-        let mut fhir_bytes = vec![0u8; fhir_len];
-        f.read_exact(&mut fhir_bytes)?;
-        let fhir_payload = String::from_utf8_lossy(&fhir_bytes).to_string();
-
+        let retry_count = read_u32(&mut cursor)?;
+        let stage_index = read_u32(&mut cursor)?;
+        let pid_len = read_u32(&mut cursor)? as usize;
+        let patient_id = String::from_utf8_lossy(read_slice(&mut cursor, pid_len)?).to_string();
+        let fhir_len = read_u32(&mut cursor)? as usize;
+        let fhir_payload = String::from_utf8_lossy(read_slice(&mut cursor, fhir_len)?).to_string();
         let fhir_procedure_payload = if has_proc {
-            f.read_exact(&mut u32_buf)?;
-            let proc_len = u32::from_le_bytes(u32_buf) as usize;
-            let mut proc_bytes = vec![0u8; proc_len];
-            f.read_exact(&mut proc_bytes)?;
-            String::from_utf8_lossy(&proc_bytes).to_string()
+            let proc_len = read_u32(&mut cursor)? as usize;
+            String::from_utf8_lossy(read_slice(&mut cursor, proc_len)?).to_string()
         } else {
             String::new()
         };
-
-        f.read_exact(&mut u32_buf)?;
-        let dicom_len = u32::from_le_bytes(u32_buf) as usize;
-        let mut dicom_payload = vec![0u8; dicom_len];
-        f.read_exact(&mut dicom_payload)?;
-
-        let job_id = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("UNKNOWN")
-            .to_string();
+        let dicom_len = read_u32(&mut cursor)? as usize;
+        let dicom_payload = read_slice(&mut cursor, dicom_len)?.to_vec();
 
         Ok(OutboxJob {
             job_id,

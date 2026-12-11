@@ -51,10 +51,10 @@ impl FhirStageReport {
         s.push_str("    }],\n");
         s.push_str("    \"text\": \"SurgicalCore Image-Guided Resection Stage\"\n");
         s.push_str("  },\n");
-        s.push_str(&format!("  \"subject\": {{ \"reference\": \"Patient/{}\" }},\n", patient_id));
+        s.push_str(&format!("  \"subject\": {{ \"identifier\": {{ \"system\": \"urn:surgicalcore:mrn\", \"value\": \"{}\" }}, \"display\": \"Patient {}\" }},\n", patient_id, patient_id));
         s.push_str(&format!("  \"performedDateTime\": \"{}\",\n", ts));
         s.push_str("  \"performer\": [{\n");
-        s.push_str(&format!("    \"actor\": {{ \"reference\": \"Practitioner/{}\" }}\n", surgeon_id));
+        s.push_str(&format!("    \"actor\": {{ \"identifier\": {{ \"system\": \"urn:surgicalcore:practitioner\", \"value\": \"{}\" }}, \"display\": \"Attending Surgeon {}\" }}\n", surgeon_id, surgeon_id));
         s.push_str("  }],\n");
         s.push_str(&format!(
             "  \"note\": [{{ \"text\": \"Stage {}, Margin Clearance: {:.2}%, Laser Energy: {:.2} J, Ablation Depth: {:.3} mm\" }}]\n",
@@ -94,15 +94,15 @@ impl FhirStageReport {
         s.push_str("      }\n    ],\n");
         s.push_str("    \"text\": \"SurgicalCore Real-Time Optical Margin Clearance Analysis\"\n");
         s.push_str("  },\n");
-        s.push_str(&format!("  \"subject\": {{\n    \"reference\": \"Patient/{}\"\n  }},\n", patient_id));
+        s.push_str(&format!("  \"subject\": {{\n    \"identifier\": {{ \"system\": \"urn:surgicalcore:mrn\", \"value\": \"{}\" }},\n    \"display\": \"Patient {}\"\n  }},\n", patient_id, patient_id));
         s.push_str(&format!("  \"effectiveDateTime\": \"{}\",\n", ts));
         s.push_str("  \"performer\": [\n    {\n");
-        s.push_str(&format!("      \"reference\": \"Practitioner/{}\",\n", surgeon_id));
-        s.push_str("      \"display\": \"Attending Surgeon\"\n");
+        s.push_str(&format!("      \"identifier\": {{ \"system\": \"urn:surgicalcore:practitioner\", \"value\": \"{}\" }},\n", surgeon_id));
+        s.push_str(&format!("      \"display\": \"Attending Surgeon {}\"\n", surgeon_id));
         s.push_str("    }\n  ],\n");
         s.push_str("  \"result\": [\n");
         s.push_str(&format!("    {{\"reference\": \"#margin-observation-{}\"}},\n", self.stage_index));
-        s.push_str(&format!("    {{\"reference\": \"#ablation-procedure-{}\"}}\n", self.stage_index));
+        s.push_str(&format!("    {{\"reference\": \"#dosimetry-observation-{}\"}}\n", self.stage_index));
         s.push_str("  ],\n");
         s.push_str("  \"contained\": [\n");
         s.push_str("    {\n");
@@ -118,16 +118,17 @@ impl FhirStageReport {
         s.push_str(&format!("      \"valueQuantity\": {{\"value\": {:.2}, \"unit\": \"%\", \"system\": \"http://unitsofmeasure.org\", \"code\": \"%\"}}\n", self.margin_clearance_percent));
         s.push_str("    },\n");
         s.push_str("    {\n");
-        s.push_str("      \"resourceType\": \"Procedure\",\n");
-        s.push_str(&format!("      \"id\": \"ablation-procedure-{}\",\n", self.stage_index));
-        s.push_str("      \"status\": \"completed\",\n");
+        s.push_str("      \"resourceType\": \"Observation\",\n");
+        s.push_str(&format!("      \"id\": \"dosimetry-observation-{}\",\n", self.stage_index));
+        s.push_str("      \"status\": \"final\",\n");
         s.push_str("      \"code\": {\n");
         s.push_str(&format!(
-            "        \"coding\": [{{\"system\": \"http://snomed.info/sct\", \"code\": \"{}\", \"display\": \"Surgical procedure\"}}]\n",
+            "        \"coding\": [{{\"system\": \"http://snomed.info/sct\", \"code\": \"{}\", \"display\": \"Surgical ablation dosimetry\"}}]\n",
             snomed_code
         ));
         s.push_str("      },\n");
-        s.push_str(&format!("      \"note\": [{{\"text\": \"Laser Energy: {:.2} J, Ablation Depth: {:.3} mm\"}}]\n", self.laser_energy_joules, self.ablation_depth_mm));
+        s.push_str(&format!("      \"valueQuantity\": {{\"value\": {:.2}, \"unit\": \"J\", \"system\": \"http://unitsofmeasure.org\", \"code\": \"J\"}},\n", self.laser_energy_joules));
+        s.push_str(&format!("      \"note\": [{{\"text\": \"Ablation Depth: {:.3} mm\"}}]\n", self.ablation_depth_mm));
         s.push_str("    }\n");
         s.push_str("  ]\n");
         s.push_str("}");

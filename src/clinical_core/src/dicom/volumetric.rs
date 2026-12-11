@@ -6,6 +6,7 @@ use std::path::Path;
 
 pub const DICOM_TRANSFER_SYNTAX_EXPLICIT_VR_LE: &str = "1.2.840.10008.1.2.1";
 pub const DICOM_SOP_CLASS_MULTIFRAME_GRAYSCALE_BYTE_SC: &str = "1.2.840.10008.5.1.4.1.1.7.2";
+pub const DICOM_SOP_CLASS_MULTIFRAME_GRAYSCALE_WORD_SC: &str = "1.2.840.10008.5.1.4.1.1.7.3";
 
 #[derive(Debug, Clone)]
 pub struct VolumetricMetadata {
@@ -70,7 +71,15 @@ impl DicomVolumetricBuilder {
         buffer.extend_from_slice(b"DICM");
 
         // 2. Group 0002 File Meta Information (Explicit VR Little Endian)
-        let sop_class = DICOM_SOP_CLASS_MULTIFRAME_GRAYSCALE_BYTE_SC;
+        let voxel_count = (self.metadata.dim_x as usize)
+            .saturating_mul(self.metadata.dim_y as usize)
+            .saturating_mul(self.metadata.dim_z.max(1) as usize);
+        let is_16bit = voxel_count > 0 && raw_voxels.len() == voxel_count * 2;
+        let sop_class = if is_16bit {
+            DICOM_SOP_CLASS_MULTIFRAME_GRAYSCALE_WORD_SC
+        } else {
+            DICOM_SOP_CLASS_MULTIFRAME_GRAYSCALE_BYTE_SC
+        };
         let transfer_syntax = DICOM_TRANSFER_SYNTAX_EXPLICIT_VR_LE;
 
         let mut meta_group = Vec::with_capacity(256);
@@ -90,8 +99,12 @@ impl DicomVolumetricBuilder {
         } else {
             self.metadata.modality.trim()
         };
+        let acc_num = format!("ACC_{}", self.metadata.patient_id);
         Self::write_ui_element(&mut buffer, 0x0008, 0x0016, sop_class);
         Self::write_ui_element(&mut buffer, 0x0008, 0x0018, &self.metadata.sop_instance_uid);
+        Self::write_text_element(&mut buffer, 0x0008, 0x0020, b"DA", "20261211");
+        Self::write_text_element(&mut buffer, 0x0008, 0x0030, b"TM", "120000");
+        Self::write_text_element(&mut buffer, 0x0008, 0x0050, b"SH", &acc_num);
         Self::write_text_element(&mut buffer, 0x0008, 0x0060, b"CS", modality);
         Self::write_text_element(
             &mut buffer,
@@ -121,27 +134,32 @@ impl DicomVolumetricBuilder {
         Self::write_text_element(&mut buffer, 0x0018, 0x0088, b"DS", "0.015625");
 
         // 7. Group 0020 Study & Series Instance UIDs
+        let series_num = format!("{}", self.metadata.stage_index.max(1));
         Self::write_ui_element(&mut buffer, 0x0020, 0x000D, &self.metadata.study_uid);
         Self::write_ui_element(&mut buffer, 0x0020, 0x000E, &self.metadata.series_uid);
+        Self::write_text_element(&mut buffer, 0x0020, 0x0011, b"IS", &series_num);
+        Self::write_text_element(&mut buffer, 0x0020, 0x0013, b"IS", "1");
 
         // 8. Group 0028 Image Pixel & Multi-Frame Module
         let frames_str = format!("{}", self.metadata.dim_z.max(1));
+        let bits: u16 = if is_16bit { 16 } else { 8 };
+        let high_bit: u16 = if is_16bit { 15 } else { 7 };
         Self::write_u16_element(&mut buffer, 0x0028, 0x0002, 1); // SamplesPerPixel = 1
         Self::write_text_element(&mut buffer, 0x0028, 0x0004, b"CS", "MONOCHROME2");
         Self::write_text_element(&mut buffer, 0x0028, 0x0008, b"IS", &frames_str); // NumberOfFrames
         Self::write_u16_element(&mut buffer, 0x0028, 0x0010, self.metadata.dim_y as u16); // Rows
         Self::write_u16_element(&mut buffer, 0x0028, 0x0011, self.metadata.dim_x as u16); // Columns
         Self::write_text_element(&mut buffer, 0x0028, 0x0030, b"DS", "0.015625\\0.015625");
-        Self::write_u16_element(&mut buffer, 0x0028, 0x0100, 8); // BitsAllocated = 8
-        Self::write_u16_element(&mut buffer, 0x0028, 0x0101, 8); // BitsStored = 8
-        Self::write_u16_element(&mut buffer, 0x0028, 0x0102, 7); // HighBit = 7
+        Self::write_u16_element(&mut buffer, 0x0028, 0x0100, bits);
+        Self::write_u16_element(&mut buffer, 0x0028, 0x0101, bits);
+        Self::write_u16_element(&mut buffer, 0x0028, 0x0102, high_bit);
         Self::write_u16_element(&mut buffer, 0x0028, 0x0103, 0); // PixelRepresentation = 0 (unsigned)
 
-        // 9. Group 7FE0 Pixel Data: (7FE0,0010) VR = OB (Explicit VR 32-bit value length)
+        // 9. Group 7FE0 Pixel Data: (7FE0,0010) VR = OW (16-bit) or OB (8-bit)
         buffer.extend_from_slice(&0x7FE0u16.to_le_bytes());
         buffer.extend_from_slice(&0x0010u16.to_le_bytes());
-        buffer.extend_from_slice(b"OB");
-        buffer.extend_from_slice(&[0x00, 0x00]); // Reserved 2 bytes for OB Explicit VR
+        buffer.extend_from_slice(if is_16bit { b"OW" } else { b"OB" });
+        buffer.extend_from_slice(&[0x00, 0x00]); // Reserved 2 bytes for OW/OB Explicit VR
         buffer.extend_from_slice(&(padded_pixel_len as u32).to_le_bytes());
         buffer.extend_from_slice(raw_voxels);
         if raw_voxels.len() & 1 != 0 {
@@ -265,6 +283,20 @@ impl DicomPart10Reader {
         while offset + 8 <= data.len() {
             let group = u16::from_le_bytes([data[offset], data[offset + 1]]);
             let element = u16::from_le_bytes([data[offset + 2], data[offset + 3]]);
+            if group == 0xFFFE {
+                // Skip item / sequence delimiter tags (FFFE,E000 / E00D / E0DD)
+                let item_len = u32::from_le_bytes([
+                    data[offset + 4],
+                    data[offset + 5],
+                    data[offset + 6],
+                    data[offset + 7],
+                ]);
+                offset += 8;
+                if element == 0xE000 && item_len != 0xFFFF_FFFF {
+                    offset = offset.saturating_add(item_len as usize).min(data.len());
+                }
+                continue;
+            }
             let vr = [data[offset + 4], data[offset + 5]];
 
             let val_len: usize;
@@ -282,6 +314,15 @@ impl DicomPart10Reader {
                     data[offset + 11],
                 ]);
                 if raw_len == 0xFFFF_FFFF {
+                    if &vr == b"SQ" {
+                        offset += 12;
+                        let delim = [0xFEu8, 0xFF, 0xDD, 0xE0, 0x00, 0x00, 0x00, 0x00];
+                        if let Some(rel) = data[offset..].windows(8).position(|w| w == delim) {
+                            offset += rel + 8;
+                            continue;
+                        }
+                        return Err("Unterminated undefined-length SQ sequence".to_string());
+                    }
                     return Err(format!(
                         "Encapsulated/undefined-length tag ({:04X},{:04X}) unsupported in uncompressed Explicit VR LE reader",
                         group, element

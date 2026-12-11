@@ -36,6 +36,27 @@ pub struct ClinicalRepository {
     job_counter: AtomicU64,
 }
 
+fn numeric_uid_component(raw: &str) -> String {
+    let stripped = raw
+        .trim()
+        .strip_prefix("MRN_")
+        .or_else(|| raw.trim().strip_prefix("MRN-"))
+        .unwrap_or_else(|| raw.trim());
+    if !stripped.is_empty()
+        && stripped.bytes().all(|b| b.is_ascii_digit())
+        && !stripped.starts_with('0')
+    {
+        return stripped.to_string();
+    }
+    let mut hash: u64 = 14695981039346656037u64;
+    for b in raw.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(1099511628211u64);
+    }
+    let val = (hash % 9_000_000_000_000_000_000u64) + 1_000_000_000u64;
+    val.to_string()
+}
+
 impl ClinicalRepository {
     pub fn new(storage_path: &str, pacs_url: &str, fhir_url: &str) -> Self {
         Self {
@@ -94,8 +115,9 @@ impl ClinicalRepository {
     /// Takes zero-copy reference to volume_slice.
     pub fn export_stage(&self, req: StageExportRequest, volume_slice: &[u8]) -> Result<String, String> {
         let job_id = format!("JOB_SC_{}", self.job_counter.fetch_add(1, Ordering::SeqCst));
-        let study_uid = format!("1.2.826.0.1.3680043.9.7128.{}", req.patient_id.replace("MRN_", ""));
-        let series_uid = format!("{}.{}", study_uid, req.stage_index);
+        let uid_comp = numeric_uid_component(&req.patient_id);
+        let study_uid = format!("1.2.826.0.1.3680043.9.7128.{}", uid_comp);
+        let series_uid = format!("{}.{}", study_uid, req.stage_index.max(1));
         let sop_instance_uid = format!("{}.1", series_uid);
 
         // 1. DICOM volumetric build

@@ -127,6 +127,16 @@ pub struct TlsConfig {
 
 impl Default for TlsConfig {
     fn default() -> Self {
+        let connect_ms = std::env::var("SURGICAL_CLINICAL_CONNECT_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(2000);
+        let io_ms = std::env::var("SURGICAL_CLINICAL_IO_TIMEOUT_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(5000);
         Self {
             ca_pem_path: std::env::var("SURGICAL_CLINICAL_CA_CERT").ok().filter(|s| !s.is_empty()),
             ca_pem_bytes: None,
@@ -136,8 +146,8 @@ impl Default for TlsConfig {
             client_key_pem_bytes: None,
             verify_peer: true,
             verify_hostname: true,
-            connect_timeout: Duration::from_millis(2000),
-            io_timeout: Duration::from_millis(5000),
+            connect_timeout: Duration::from_millis(connect_ms),
+            io_timeout: Duration::from_millis(io_ms),
         }
     }
 }

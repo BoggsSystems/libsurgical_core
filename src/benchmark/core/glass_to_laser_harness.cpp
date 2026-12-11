@@ -18,6 +18,7 @@
 #elif defined(__linux__)
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #endif
 
 namespace SurgicalCore::Benchmark {
@@ -65,8 +66,20 @@ GlassToLaserClosedLoopMetrics GlassToLaserClosedLoopHarness::run_benchmark(
 #if defined(__APPLE__)
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #elif defined(__linux__)
-    // Lock pages in RAM to prevent page-fault traps; avoid tight-loop SCHED_FIFO >950ms kernel RT throttling (50ms stall)
-    (void)mlockall(MCL_CURRENT | MCL_FUTURE);
+    // Lock resident pages without blocking CUDA/TensorRT VA reservation under finite RLIMIT_MEMLOCK.
+    rlimit rl{};
+    if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0) {
+        if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_max == RLIM_INFINITY) {
+            rl.rlim_cur = RLIM_INFINITY;
+            (void)setrlimit(RLIMIT_MEMLOCK, &rl);
+            (void)getrlimit(RLIMIT_MEMLOCK, &rl);
+        }
+        if (rl.rlim_cur == RLIM_INFINITY) {
+            (void)mlockall(MCL_CURRENT | MCL_FUTURE);
+        } else {
+            (void)mlockall(MCL_CURRENT);
+        }
+    }
 #endif
     GlassToLaserClosedLoopMetrics metrics{};
     metrics.total_cycles_measured = cycle_count;

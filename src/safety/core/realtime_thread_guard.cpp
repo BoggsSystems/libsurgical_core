@@ -11,6 +11,9 @@
 #include <pthread.h>
 #include <sched.h>
 #include <sys/mman.h>
+#if defined(__linux__)
+#include <sys/resource.h>
+#endif
 #include <time.h>
 
 #if defined(__APPLE__)
@@ -88,7 +91,27 @@ RealtimeCapabilityStatus RealtimeThreadGuard::activate() noexcept {
     // 1. Lock process virtual address space pages in RAM to prevent major/minor page faults on hot path
     if (config_.lock_memory_pages) {
         errno = 0;
-        if (::mlockall(MCL_CURRENT | MCL_FUTURE) == 0) {
+        int lock_flags = MCL_CURRENT | MCL_FUTURE;
+#if defined(__linux__)
+        rlimit rl{};
+        if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0) {
+            if (rl.rlim_cur != RLIM_INFINITY && rl.rlim_max == RLIM_INFINITY) {
+                rl.rlim_cur = RLIM_INFINITY;
+                (void)setrlimit(RLIMIT_MEMLOCK, &rl);
+                (void)getrlimit(RLIMIT_MEMLOCK, &rl);
+            }
+            if (rl.rlim_cur != RLIM_INFINITY) {
+                // Avoid starving CUDA/TensorRT UVM reservations when RLIMIT_MEMLOCK is finite.
+                lock_flags = MCL_CURRENT;
+            }
+        }
+#endif
+        int rc = ::mlockall(lock_flags);
+        if (rc != 0 && lock_flags != MCL_CURRENT) {
+            errno = 0;
+            rc = ::mlockall(MCL_CURRENT);
+        }
+        if (rc == 0) {
             status_.mlockall_succeeded = true;
             status_.mlockall_errno = 0;
         } else {

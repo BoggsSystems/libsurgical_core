@@ -595,3 +595,80 @@ fn test_outbox_strict_error_propagation_and_circuit_breaker_recovery() {
     jh.join().unwrap();
     let _ = std::fs::remove_dir_all(format!("{}_spool", tmp_dir.display()));
 }
+
+#[test]
+fn test_encrypted_scoe_outbox_wal_and_tamper_rejection() {
+    use surgical_clinical::spooler::{JobState, OutboxJob, TransactionalOutbox};
+
+    let tmp_dir = std::env::temp_dir().join(format!("sc_scoe_wal_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(format!("{}_spool", tmp_dir.display()));
+    let storage = tmp_dir.to_string_lossy().into_owned();
+    let wal_key = [0x42u8; 32];
+
+    let mut dicom_payload = vec![0u8; 140];
+    dicom_payload[128..132].copy_from_slice(b"DICM");
+
+    {
+        let outbox = TransactionalOutbox::new_with_wal_key(
+            &storage,
+            "mock://127.0.0.1:8042",
+            "mock://127.0.0.1:8080/fhir",
+            wal_key,
+        );
+        outbox.enqueue(OutboxJob {
+            job_id: "JOB_SCOE_1".to_string(),
+            patient_id: "MRN_SECRET_999".to_string(),
+            stage_index: 1,
+            dicom_payload: Arc::new(dicom_payload),
+            fhir_payload: "{\"resourceType\":\"DiagnosticReport\"}".to_string(),
+            fhir_procedure_payload: "{\"resourceType\":\"Procedure\"}".to_string(),
+            state: JobState::Pending,
+            retry_count: 0,
+        });
+    }
+
+    let job_path = std::path::PathBuf::from(format!("{}_spool/JOB_SCOE_1.job", storage));
+    let on_disk = std::fs::read(&job_path).expect("encrypted .job file on disk");
+    assert_eq!(&on_disk[..4], b"SCOE");
+    assert!(!on_disk.windows(14).any(|w| w == b"MRN_SECRET_999"));
+    assert!(!on_disk.windows(4).any(|w| w == b"DICM"));
+
+    // Valid key recovers job across restart
+    {
+        let recovered = TransactionalOutbox::new_with_wal_key(
+            &storage,
+            "mock://127.0.0.1:8042",
+            "mock://127.0.0.1:8080/fhir",
+            wal_key,
+        );
+        assert_eq!(recovered.pending_count(), 1);
+    }
+
+    // Wrong key MUST NOT decrypt job
+    {
+        let wrong = TransactionalOutbox::new_with_wal_key(
+            &storage,
+            "mock://127.0.0.1:8042",
+            "mock://127.0.0.1:8080/fhir",
+            [0x99u8; 32],
+        );
+        assert_eq!(wrong.pending_count(), 0);
+    }
+
+    // 1-bit ciphertext tamper MUST fail GCM verification
+    let mut tampered = on_disk.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    std::fs::write(&job_path, &tampered).unwrap();
+    {
+        let tampered_open = TransactionalOutbox::new_with_wal_key(
+            &storage,
+            "mock://127.0.0.1:8042",
+            "mock://127.0.0.1:8080/fhir",
+            wal_key,
+        );
+        assert_eq!(tampered_open.pending_count(), 0);
+    }
+
+    let _ = std::fs::remove_dir_all(format!("{}_spool", tmp_dir.display()));
+}

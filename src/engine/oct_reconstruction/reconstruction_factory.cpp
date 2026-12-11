@@ -1,13 +1,22 @@
 #include "reconstruction_factory.hpp"
 #include "cpu_reconstruction_engine.hpp"
+#if defined(SURGICAL_CORE_HAS_CUDA_RECON)
+#include "cuda_reconstruction_engine.hpp"
+#endif
 
 namespace SurgicalCore::Reconstruction {
 
 std::unique_ptr<IOCTReconstructionEngine> ReconstructionFactory::create_engine(
     const ReconstructionParams& params
 ) {
-    // In production builds with CUDA enabled, this can instantiate CUDAReconstructionEngine.
-    // For high-speed portable builds, it instantiates the optimized SIMD CPU engine.
+#if defined(SURGICAL_CORE_HAS_CUDA_RECON)
+    if (CUDAReconstructionEngine::is_cuda_device_available()) {
+        auto gpu = std::make_unique<CUDAReconstructionEngine>();
+        if (gpu->configure(params)) {
+            return gpu;
+        }
+    }
+#endif
     return std::make_unique<CPUReconstructionEngine>(params);
 }
 

@@ -4,6 +4,7 @@
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
@@ -511,4 +512,105 @@ cleanup:
     EVP_PKEY_free(pkey);
     ERR_clear_error();
     return ok;
+}
+
+int sc_crypto_random_bytes(uint8_t* out, size_t len) {
+    if (!out || len == 0) {
+        return 0;
+    }
+    return RAND_bytes(out, (int)len) == 1 ? 1 : 0;
+}
+
+int sc_crypto_sha256(const uint8_t* data, size_t len, uint8_t out32[32]) {
+    if (!out32 || (!data && len > 0)) {
+        return 0;
+    }
+    unsigned int out_len = 0;
+    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+    if (!ctx) {
+        return 0;
+    }
+    int ok = EVP_DigestInit_ex(ctx, EVP_sha256(), NULL) == 1 &&
+             (len == 0 || EVP_DigestUpdate(ctx, data, len) == 1) &&
+             EVP_DigestFinal_ex(ctx, out32, &out_len) == 1 &&
+             out_len == 32;
+    EVP_MD_CTX_free(ctx);
+    return ok ? 1 : 0;
+}
+
+int sc_aes256_gcm_seal(
+    const uint8_t key[32],
+    const uint8_t iv[12],
+    const uint8_t* aad,
+    size_t aad_len,
+    const uint8_t* pt,
+    size_t pt_len,
+    uint8_t* ct_out,
+    uint8_t tag_out[16]
+) {
+    if (!key || !iv || !tag_out || (pt_len > 0 && (!pt || !ct_out))) {
+        return 0;
+    }
+    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) {
+        return 0;
+    }
+    int len = 0;
+    int total = 0;
+    int ok = EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) == 1 &&
+             EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) == 1 &&
+             EVP_EncryptInit_ex(ctx, NULL, NULL, key, iv) == 1;
+    if (ok && aad && aad_len > 0) {
+        ok = EVP_EncryptUpdate(ctx, NULL, &len, aad, (int)aad_len) == 1;
+    }
+    if (ok && pt_len > 0) {
+        ok = EVP_EncryptUpdate(ctx, ct_out, &len, pt, (int)pt_len) == 1;
+        total += len;
+    }
+    if (ok) {
+        ok = EVP_EncryptFinal_ex(ctx, ct_out + total, &len) == 1;
+        total += len;
+    }
+    if (ok) {
+        ok = EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, tag_out) == 1;
+    }
+    EVP_CIPHER_CTX_free(ctx);
+    ERR_clear_error();
+    return ok ? 1 : 0;
+}
+
+int sc_aes256_gcm_open(
+    const uint8_t key[32],
+    const uint8_t iv[12],
+    const uint8_t* aad,
+    size_t aad_len,
+    const uint8_t* ct,
+    size_t ct_len,
+    const uint8_t tag[16],
+    uint8_t* pt_out
+) {
+    if (!key || !iv || !tag || (ct_len > 0 && (!ct || !pt_out))) {
+        return 0;
+    }
+    EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) {
+        return 0;
+    }
+    int len = 0;
+    int ok = EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, NULL, NULL) == 1 &&
+             EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, NULL) == 1 &&
+             EVP_DecryptInit_ex(ctx, NULL, NULL, key, iv) == 1;
+    if (ok && aad && aad_len > 0) {
+        ok = EVP_DecryptUpdate(ctx, NULL, &len, aad, (int)aad_len) == 1;
+    }
+    if (ok && ct_len > 0) {
+        ok = EVP_DecryptUpdate(ctx, pt_out, &len, ct, (int)ct_len) == 1;
+    }
+    if (ok) {
+        ok = EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, (void*)tag) == 1 &&
+             EVP_DecryptFinal_ex(ctx, pt_out + (ct_len > 0 ? len : 0), &len) == 1;
+    }
+    EVP_CIPHER_CTX_free(ctx);
+    ERR_clear_error();
+    return ok ? 1 : 0;
 }

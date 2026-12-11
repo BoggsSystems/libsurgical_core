@@ -83,13 +83,13 @@ struct FastFourierTransform::Impl {
         forward_plan_ = fftwf_plan_dft_1d(
             static_cast<int>(n),
             reinterpret_cast<fftwf_complex*>(in_buf_.data()),
-            reinterpret_cast<fftwf_complex*>(out_buf_.data()),
+            reinterpret_cast<fftwf_complex*>(in_buf_.data()),
             FFTW_FORWARD, FFTW_ESTIMATE
         );
         inverse_plan_ = fftwf_plan_dft_1d(
             static_cast<int>(n),
             reinterpret_cast<fftwf_complex*>(in_buf_.data()),
-            reinterpret_cast<fftwf_complex*>(out_buf_.data()),
+            reinterpret_cast<fftwf_complex*>(in_buf_.data()),
             FFTW_BACKWARD, FFTW_ESTIMATE
         );
     }

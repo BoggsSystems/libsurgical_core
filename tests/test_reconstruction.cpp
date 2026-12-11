@@ -157,14 +157,23 @@ void test_end_to_end_bscan_reconstruction() {
     auto engine = ReconstructionFactory::create_engine(params);
     ReconstructedBScanView out_view;
 
-    // 5. Reconstruct B-scan
+    // 5. Reconstruct B-scan (GPU cuFFT when available, CPU fallback otherwise) and cross-check vs CPU reference
     assert(engine->process_b_scan(raw_view, out_view));
+    CPUReconstructionEngine cpu_ref(params);
+    ReconstructedBScanView ref_view;
+    assert(cpu_ref.process_b_scan(raw_view, ref_view));
 
     assert(out_view.frame_index == 101);
     assert(out_view.width == raw_view.width);
     assert(out_view.depth == raw_view.height);
     assert(out_view.db_reflectivity != nullptr);
     assert(out_view.peak_snr_db > 0.0f);
+    assert(out_view.total_voxels == ref_view.total_voxels);
+    float max_diff_db = 0.0f;
+    for (size_t i = 0; i < out_view.total_voxels; ++i) {
+        max_diff_db = std::max(max_diff_db, std::abs(out_view.db_reflectivity[i] - ref_view.db_reflectivity[i]));
+    }
+    assert(max_diff_db < 0.05f);
 
     auto telem = engine->get_telemetry();
     std::cout << "       -> Reconstructed " << out_view.width << "x" << out_view.depth

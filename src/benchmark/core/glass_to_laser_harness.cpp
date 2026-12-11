@@ -107,8 +107,23 @@ GlassToLaserClosedLoopMetrics GlassToLaserClosedLoopHarness::run_benchmark(
     ai_cfg.kerf_ribbon_mode = true;
     ai_cfg.kerf_ribbon_stride_y = kStrideY;
 
-    SurgicalCore::AI::StreamingAIPipeline ai_pipeline(ai_cfg);
-    ai_pipeline.initialize();
+#if defined(SC_ENABLE_TENSORRT)
+    ai_cfg.model_config.backend = SurgicalCore::AI::BackendType::TENSORRT_CUDA;
+    ai_cfg.model_config.precision = SurgicalCore::AI::Precision::FP16;
+    ai_cfg.model_config.engine_cache_path = "models/micro_unet3d_64.engine";
+#endif
+
+    auto ai_pipeline_ptr = std::make_unique<SurgicalCore::AI::StreamingAIPipeline>(ai_cfg);
+    ai_pipeline_ptr->initialize();
+#if defined(SC_ENABLE_TENSORRT)
+    if (!ai_pipeline_ptr->is_neural_weights_loaded()) {
+        ai_cfg.model_config.backend = SurgicalCore::AI::BackendType::ONNX_RUNTIME;
+        ai_cfg.model_config.engine_cache_path.clear();
+        ai_pipeline_ptr = std::make_unique<SurgicalCore::AI::StreamingAIPipeline>(ai_cfg);
+        ai_pipeline_ptr->initialize();
+    }
+#endif
+    auto& ai_pipeline = *ai_pipeline_ptr;
     metrics.real_neural_weights_executed = ai_pipeline.is_neural_weights_loaded();
 
     // 3. Registration, 20 kHz Galvo Trajectory Planner & Armed VirtualFPGABus

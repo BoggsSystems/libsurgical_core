@@ -6,6 +6,7 @@
 #include "margin_clearance_calculator.hpp"
 #include "model_config.hpp"
 #include "onnx_inference_engine.hpp"
+#include "tensorrt_inference_engine.hpp"
 #include "segmentation_types.hpp"
 #include "spatial_registration_engine.hpp"
 #include "svo_volume.hpp"
@@ -449,7 +450,15 @@ struct ProcedureProfileRunner::Impl {
     Safety::BlackBox524BRecorder                             blackbox{};
 
     std::unique_ptr<AI::ONNXInferenceEngine>                 onnx_engine{};
+    std::unique_ptr<AI::TensorRTInferenceEngine>             trt_engine{};
     std::unique_ptr<Reconstruction::SVOVolume>               svo_volume{};
+
+    [[nodiscard]] AI::ISegmentationEngine* active_seg_engine() const noexcept {
+        if (trt_engine && trt_engine->is_hardware_accelerated()) {
+            return trt_engine.get();
+        }
+        return onnx_engine.get();
+    }
     AI::VoxelProbabilityMap                                  prob_map{};
     AI::MarginMesh                                           tumor_mesh{};
     std::unique_ptr<AI::MarginClearanceCalculator>           clearance_calc{};
@@ -1175,6 +1184,34 @@ bool ProcedureProfileRunner::configure_and_arm(std::string& out_error) {
         return false;
     }
 
+#if defined(SC_ENABLE_TENSORRT)
+    // Prefer hardware CUDA/TensorRT (FP16 + cudaGraph) when built with SC_ENABLE_TENSORRT on GPU hosts.
+    {
+        AI::ModelConfig trt_cfg = ai_cfg;
+        trt_cfg.backend = AI::BackendType::TENSORRT_CUDA;
+        trt_cfg.precision = AI::Precision::FP16;
+        std::string engine_path = arming_report_.resolved_onnx_path;
+        const size_t ext_pos = engine_path.rfind(".onnx");
+        if (ext_pos != std::string::npos && ext_pos + 5U == engine_path.size()) {
+            engine_path.replace(ext_pos, 5U, ".engine");
+        } else {
+            engine_path += ".plan";
+        }
+        for (size_t p = engine_path.find(".onnx"); p != std::string::npos; p = engine_path.find(".onnx")) {
+            engine_path.replace(p, 5U, "_plan");
+        }
+        trt_cfg.engine_cache_path = std::move(engine_path);
+        auto candidate_trt = std::make_unique<AI::TensorRTInferenceEngine>(trt_cfg);
+        if (candidate_trt->is_hardware_accelerated()) {
+            impl_->trt_engine = std::move(candidate_trt);
+        } else {
+            impl_->trt_engine.reset();
+        }
+    }
+#else
+    impl_->trt_engine.reset();
+#endif
+
     // 5. Initialize 3D SE(3) SpatialRegistrationEngine (AX = XB Hand-Eye Calibration) & 20 kHz Trajectory Planner
     auto make_rot_trans = [](char axis, float angle_rad, float tx, float ty, float tz) {
         Registration::Matrix4x4f M = Registration::Matrix4x4f::identity();
@@ -1463,7 +1500,8 @@ bool ProcedureProfileRunner::execute_single_closed_loop_tick(
     }
 
     const auto t_onnx_start = std::chrono::steady_clock::now();
-    const bool seg_ok = impl_->onnx_engine->segment_volume(*impl_->svo_volume, impl_->prob_map);
+    AI::ISegmentationEngine* seg_engine = impl_->active_seg_engine();
+    const bool seg_ok = seg_engine && seg_engine->segment_volume(*impl_->svo_volume, impl_->prob_map);
     const auto t_onnx_end = std::chrono::steady_clock::now();
     if (!seg_ok) {
         return false;
@@ -1490,7 +1528,9 @@ bool ProcedureProfileRunner::execute_single_closed_loop_tick(
     }
 
     impl_->tumor_mesh.clear();
-    impl_->onnx_engine->extract_margin_mesh(impl_->prob_map, impl_->tumor_mesh);
+    if (AI::ISegmentationEngine* seg_engine = impl_->active_seg_engine()) {
+        seg_engine->extract_margin_mesh(impl_->prob_map, impl_->tumor_mesh);
+    }
 
     const float field_radius_um = 32.0f * pitch.x;
     const float critical_floor_z_um = static_cast<float>(min_critical_floor_z) * pitch.z;
@@ -1756,7 +1796,8 @@ SteadyStateBenchmarkMetrics ProcedureProfileRunner::run_steady_state_benchmark(u
     metrics.primary_phy_id = primary_phy.phy_id;
     metrics.pacer_hz = primary_phy.pacer_hz;
     metrics.real_onnx_weights_executed =
-        impl_->onnx_engine->is_model_loaded() && impl_->onnx_engine->is_hardware_accelerated();
+        (impl_->trt_engine && impl_->trt_engine->is_hardware_accelerated()) ||
+        (impl_->onnx_engine->is_model_loaded() && impl_->onnx_engine->is_hardware_accelerated());
 
     // 2 Warm-up closed-loop frames to prime ONNX Runtime execution arenas
     for (uint32_t w = 0; w < 2U; ++w) {

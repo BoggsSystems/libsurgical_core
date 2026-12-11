@@ -1,4 +1,5 @@
 #include "benchmark_harnesses.hpp"
+#include <filesystem>
 #include <iostream>
 #include <fstream>
 
@@ -14,8 +15,11 @@ int main(int argc, char** argv) {
 
     // 1. Run Glass-to-Glass Optical Latency Benchmark
     std::cout << "\n[1/4] Executing 500-Frame Glass-to-Glass Viewport Latency Benchmark..." << std::endl;
-    GlassToGlassHarness g2g_harness;
-    auto g2g_metrics = g2g_harness.run_benchmark(500);
+    GlassToGlassMetrics g2g_metrics{};
+    {
+        GlassToGlassHarness g2g_harness;
+        g2g_metrics = g2g_harness.run_benchmark(500);
+    }
 
     std::cout << "  • Frames Sampled:          " << g2g_metrics.total_frames_measured << std::endl;
     std::cout << "  • Mean Latency:            " << g2g_metrics.mean_latency_ms << " ms (Target: < 5.0 ms)" << std::endl;
@@ -27,8 +31,11 @@ int main(int argc, char** argv) {
 
     // 2. Run Glass-to-Laser Closed-Loop (< 20.0 ms De Novo SLA) Benchmark
     std::cout << "\n[2/4] Executing 500-Cycle Glass-to-Laser Closed-Loop (< 20.0 ms De Novo SLA) Benchmark..." << std::endl;
-    GlassToLaserClosedLoopHarness g2l_harness;
-    auto g2l_metrics = g2l_harness.run_benchmark(500, OpticalAcquisitionMode::VCSEL_OCT_200KHZ);
+    GlassToLaserClosedLoopMetrics g2l_metrics{};
+    {
+        GlassToLaserClosedLoopHarness g2l_harness;
+        g2l_metrics = g2l_harness.run_benchmark(500, OpticalAcquisitionMode::VCSEL_OCT_200KHZ);
+    }
 
     std::cout << "  • Cycles Sampled (64^3):   " << g2l_metrics.total_cycles_measured << std::endl;
     std::cout << "  • Real 3D ONNX Weights:    " << (g2l_metrics.real_neural_weights_executed ? "ACTIVE (SegResNet3D 64^3)" : "FALLBACK") << std::endl;
@@ -43,8 +50,11 @@ int main(int argc, char** argv) {
 
     // 3. Run Hardware-in-the-Loop (HIL) Safety Trip Benchmark
     std::cout << "\n[3/4] Executing HIL 10 kHz OCT Motion Gate & 0.38 us TeO2 AOM Trip Benchmark..." << std::endl;
-    HILSafetySimulator hil_harness;
-    auto hil_metrics = hil_harness.run_safety_trip_benchmark(250.0f); // 250 µm motion injected
+    HILSafetyMetrics hil_metrics{};
+    {
+        HILSafetySimulator hil_harness;
+        hil_metrics = hil_harness.run_safety_trip_benchmark(250.0f); // 250 µm motion injected
+    }
 
     std::cout << "  • Injected Motion:         " << hil_metrics.injected_displacement_um << " µm (> 20.0 µm anchor limit)" << std::endl;
     std::cout << "  • 10 kHz OCT Gate + AOM:   " << hil_metrics.worst_case_motion_to_blank_us << " us (100 us sample + 0.38 us AOM)" << std::endl;
@@ -72,6 +82,8 @@ int main(int argc, char** argv) {
 
     // 5. Generate Formal FDA De Novo / 510(k) V&V Report
     std::string report = proc_harness.generate_regulatory_report(g2g_metrics, g2l_metrics, hil_metrics, proc_summary);
+    std::error_code dir_ec;
+    std::filesystem::create_directories("reports", dir_ec);
     std::ofstream out_file("reports/fda_510k_verification_report.md");
     if (out_file.is_open()) {
         out_file << report;
